@@ -93,7 +93,7 @@ fetch news (yfinance news + Yahoo RSS, deduped)
 - Positions are marked to market with Black-Scholes and settled at expiry or
   on reversal; P&L includes commission friction.
 - Resolved outcomes drive three adaptive mechanisms (see
-  `optbot/feedback.py`): fusion weight adaptation (each resolved trade is
+  `stockbot/feedback.py`): fusion weight adaptation (each resolved trade is
   learned from exactly once, via a high-water mark in the ledger),
   defensive threshold widening, and ground-truth labelling of LLM verdicts.
 - The labelled verdicts accumulate in the `llm_verdicts` table as a
@@ -117,7 +117,7 @@ Live trading is **off by default and fails closed**:
 2. Broker credentials in the environment (defaults expect
    `ALPACA_API_KEY` / `ALPACA_SECRET_KEY`; rename in `brokers.py` for any
    broker that offers an official API).
-3. `optbot/brokers.py::LiveBroker.execute` is an unimplemented seam — wire
+3. `stockbot/brokers.py::LiveBroker.execute` is an unimplemented seam — wire
    it to your broker's API. The pipeline already produces every order field
    (ticker, call/put, contracts, strike, expiry).
 
@@ -142,10 +142,10 @@ options (order-ticket assist mode, or a broker with a real API).
 ## Layout
 
 ```
-callput-bot/
+stockbot/
 ├── config.yaml            # universe, thresholds, LLM provider, risk, learning
 ├── run.py                 # entry point
-├── optbot/
+├── stockbot/
 │   ├── config.py           # YAML + defaults, dotted access
 │   ├── data_market.py      # yfinance OHLCV with accumulating cache
 │   ├── data_news.py        # news ingestion (yfinance + RSS), normalized

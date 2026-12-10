@@ -145,7 +145,7 @@ def cmd_state(args):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(prog="callput-bot",
+    parser = argparse.ArgumentParser(prog="stockbot",
                                      description="Call/put signal bot: ML + LLM news fusion")
     parser.add_argument("--config", default=None, help="path to config.yaml")
     parser.add_argument("-v", "--verbose", action="store_true")

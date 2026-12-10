@@ -13,12 +13,12 @@ logging.disable(logging.WARNING)  # keep test output clean (defence warnings are
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from optbot.config import load_config
-from optbot.feedback import resolve_llm_verdicts, update_fusion_weights
-from optbot.fusion import FusionState
-from optbot.ledger import Ledger
-from optbot.news_analyst import NewsAnalyst, NewsVerdict
-from optbot.risk import maybe_defend
+from stockbot.config import load_config
+from stockbot.feedback import resolve_llm_verdicts, update_fusion_weights
+from stockbot.fusion import FusionState
+from stockbot.ledger import Ledger
+from stockbot.news_analyst import NewsAnalyst, NewsVerdict
+from stockbot.risk import maybe_defend
 
 
 def _tmp_ledger() -> Ledger:
@@ -56,7 +56,8 @@ def test_weights_learn_once():
 
 def test_verdict_dedupe():
     led = _tmp_ledger()
-    today = "2026-12-06"
+    import time as _time
+    today = _time.strftime("%Y-%m-%d")  # record_verdict stamps the real clock
     assert not led.has_verdict_today("SPY", today)
     v = NewsVerdict(ticker="SPY", direction="flat", conviction=0.5,
                     sentiment_score=0.0, provider="test")
@@ -106,7 +107,7 @@ def test_heuristic_word_boundaries():
     'bank', 'cut' not 'execution', 'gain' not 'again'."""
     cfg = load_config(None)
     analyst = NewsAnalyst(cfg)
-    from optbot.data_news import Article
+    from stockbot.data_news import Article
     arts = [Article(ticker="SPY", title="Banks beat execution fears again",
                     summary="No fraud; officials deny a ban on the decline")]
     # 'beat' is bullish and 'fraud'/'ban'/'decline' are bearish words but only

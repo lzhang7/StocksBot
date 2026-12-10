@@ -1,4 +1,4 @@
-# Development Notes — callput-bot
+# Development Notes — stockbot
 
 Owner's vision (2026-12-06): combine classical ML time-series prediction with
 LLM news reasoning to issue call/put suggestions on a small, flexible universe

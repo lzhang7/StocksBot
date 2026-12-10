@@ -1,5 +1,5 @@
 #!/bin/zsh
-# Install (or remove) the daily launchd job for callput-bot.
+# Install (or remove) the daily launchd job for stockbot.
 #
 # Usage:
 #   ./scripts/install_scheduler.sh            # install, runs daily at 13:30 local
@@ -13,7 +13,7 @@ set -euo pipefail
 
 PROJ_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 PYTHON="$(command -v python3)"
-LABEL="com.callputbot.daily"
+LABEL="com.stockbot.daily"
 PLIST="$HOME/Library/LaunchAgents/${LABEL}.plist"
 
 if [[ "${1:-}" == "--remove" ]]; then
