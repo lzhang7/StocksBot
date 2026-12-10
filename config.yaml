@@ -1,0 +1,98 @@
+# =====================================================================
+# Call/Put Bot configuration
+# =====================================================================
+
+# The trading universe — fully flexible, edit freely. Broad aggregate/ETF
+# tickers (e.g. SPY, QQQ) work well as the core; add individual names or
+# more ETFs as desired. Fewer tickers = more per-ticker depth.
+universe:
+  - SPY
+
+data_dir: data
+db_path: data/ledger.db
+
+market:
+  history_period: 2y        # how far back to pull daily bars on each run
+  history_interval: 1d
+
+ml:
+  # Binary classification target: will the close N business days ahead be
+  # above today's close? This horizon drives the ML target, the LLM prompt
+  # and verdict labelling — one knob for all three.
+  horizon_days: 5
+  test_size: 0.2            # walk-forward validation split (chronological)
+  n_estimators: 400
+  min_train_rows: 300       # refuse to trade a ticker with less data
+
+news:
+  max_articles_per_ticker: 25
+  # Also pull the Yahoo Finance RSS headline feed in addition to
+  # yfinance's news endpoint (free, no key).
+  use_yahoo_rss: true
+
+llm:
+  # Provider-agnostic (OpenAI-compatible). Default: LM Studio local server.
+  #   LM Studio (local): base_url: http://localhost:1234/v1,  api_key_env: ""
+  #   OpenAI:            base_url: https://api.openai.com/v1, api_key_env: OPENAI_API_KEY
+  #   Ollama:            base_url: http://localhost:11434/v1, api_key_env: ""
+  # If the endpoint is unreachable the bot falls back to a deterministic
+  # keyword-heuristic scorer so the pipeline still runs end-to-end.
+  provider: lm-studio
+  base_url: http://localhost:1234/v1
+  api_key_env: ""          # no key needed for local LM Studio
+  # "auto" picks the first loaded chat model from the server's /v1/models
+  # list (skipping embedding/STT/TTS models), or set an explicit model id.
+  model: auto
+  # Ask the server for JSON output when supported (falls back gracefully).
+  json_mode: true
+  temperature: 0.2
+  max_articles: 12           # articles fed to the LLM per ticker (newest first)
+  timeout_s: 120
+  fallback_heuristic: true
+
+fusion:
+  # combined_score = w_ml * ml_score + w_llm * llm_score
+  # where ml_score = 2*p(up) - 1 in [-1, 1], llm_score in [-1, 1].
+  w_ml: 0.5
+  w_llm: 0.5
+  # Trade when |combined_score| >= threshold. Adapted by the feedback loop.
+  call_threshold: 0.35
+  put_threshold: -0.35
+  # LLM must independently agree in direction (or abstain) for a trade.
+  require_llm_agreement: true
+  # Minimum calibrated ML probability of the predicted direction.
+  min_ml_probability: 0.55
+
+risk:
+  starting_equity: 100000.0
+  # Fraction of current equity allocated as premium per position.
+  risk_fraction_per_trade: 0.02
+  max_open_positions: 5
+  max_positions_per_ticker: 1
+  # Options parameters (shadow broker approximates fills).
+  option_moneyness: 1.0        # 1.0 = ATM strike
+  target_dte: 30               # target days-to-expiry
+  # Defensive mode: if rolling hit rate over this window drops below floor,
+  # thresholds are widened automatically.
+  hitrate_window: 40
+  hitrate_floor: 0.52
+  threshold_widening_step: 0.05
+  max_threshold: 0.90           # cap for defensive threshold widening
+
+learning:
+  # Online adaptation rate for fusion weights (per resolved signal,
+  # learned exactly once via a high-water mark in the ledger).
+  weight_lr: 0.02
+  # Retrain ML models every N pipeline runs.
+  retrain_every: 5
+
+execution:
+  # shadow | live.  LIVE requires explicit --live on the CLI plus broker
+  # credentials; shadow is the safe default and is always available.
+  mode: shadow
+  # Assumed friction for shadow fills (per contract, one-way).
+  slippage_per_contract: 0.02
+  commission_per_contract: 0.65
+
+backtest:
+  days: 252
