@@ -332,6 +332,44 @@ def test_rolling_hitrate_book_isolation():
     print("test_rolling_hitrate_book_isolation: OK")
 
 
+def test_hidden_book_scope():
+    """Review fix: hides are book-scoped when given a book (web Today view)
+    and global when book=NULL (CLI path). A book-scoped hide must not blank
+    a different book."""
+    led = _tmp_ledger()
+    led.hide("SPY", book="core")
+    assert led.hidden_tickers() == {"SPY"}          # global view: everything
+    assert led.hidden_tickers(book="core") == {"SPY"}
+    assert led.hidden_tickers(book="other") == set()  # scoped hide stays scoped
+    led.unhide("SPY")
+    led.hide("SPY")                                   # CLI path: book NULL
+    assert led.hidden_tickers(book="other") == {"SPY"}  # global hides everywhere
+    assert led.hidden_tickers(book="core") == {"SPY"}
+
+
+def test_model_horizon_stamp():
+    """Review fix: trained bundles carry their horizon so the pipeline can
+    force a retrain when the owner changes ml.horizon_days (a model trained
+    at horizon X predicts a different label than horizon Y)."""
+    import numpy as np
+    import pandas as pd
+    from stockbot.books import load_books
+    from stockbot.ml_model import train_ticker_model
+
+    rng = np.random.default_rng(7)
+    n = 400
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.01, n)))
+    df = pd.DataFrame({
+        "Open": close, "High": close * 1.01, "Low": close * 0.99,
+        "Close": close, "Volume": rng.integers(100_000, 1_000_000, n).astype(float),
+    }, index=pd.bdate_range("2024-01-01", periods=n))
+
+    book = load_books(load_config(None))["core"]
+    bundle = train_ticker_model(df, book.cfg, "TEST", horizon=21)
+    assert bundle is not None, "synthetic frame should train"
+    assert bundle.horizon_days == 21
+
+
 def test_brief_filters_hidden_tickers():
     """Owner decision #8: Hide filters the Today view (the brief) while the
     ledger keeps recording."""
@@ -378,4 +416,6 @@ if __name__ == "__main__":
     test_recency_window_keeps_unknown_dates()
     test_rolling_hitrate_book_isolation()
     test_brief_filters_hidden_tickers()
+    test_hidden_book_scope()
+    test_model_horizon_stamp()
     print("all tests passed")

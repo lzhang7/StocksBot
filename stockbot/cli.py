@@ -65,11 +65,17 @@ def cmd_train(args):
             except Exception as e:  # noqa: BLE001
                 print(f"{book.name}/{ticker}: no data ({e})")
                 continue
-            from .ml_model import train_ticker_model
+            from .ml_model import bundle_metrics, train_ticker_model
             bundle = train_ticker_model(df, book.cfg, ticker, horizon=book.horizon_days)
             if bundle:
                 path = pipe._model_path(book.name, ticker)
                 bundle.save(path)
+                # Same audit trail the pipeline writes on scheduled retrains —
+                # `train` must not create a blind spot in the Health trend.
+                pipe.ledger.record_model_run(
+                    book=book.name, ticker=ticker,
+                    horizon_days=book.horizon_days,
+                    metrics=bundle_metrics(bundle))
                 print(f"{book.name}/{ticker}: trained, val metrics = {bundle.metrics}"
                       + (f", magnitude = {bundle.magnitude.metrics}"
                          if bundle.magnitude else ""))
@@ -298,6 +304,10 @@ def cmd_web(args):
     app = create_app(cfg_path=args.config)
     host = args.host or str(cfg.get("web.host", "127.0.0.1"))
     port = int(args.port or cfg.get("web.port", 8420))
+    if str(host).lower() not in ("127.0.0.1", "localhost", "::1"):
+        print("*** WARNING: binding beyond loopback exposes an UNAUTHENTICATED "
+              "dashboard (no auth exists — plan §3.3 scopes this tool to "
+              "localhost). ***")
     print(f"stockbot dashboard: http://{host}:{port}  (Ctrl-C to stop)")
     uvicorn.run(app, host=host, port=port, log_level="warning")
 

@@ -124,6 +124,10 @@ _V2_VERDICT_COLUMNS = {
     "horizon_days": "INTEGER",
     "cited_urls": "TEXT",
     "hallucination_flag": "INTEGER DEFAULT 0",
+    # Phase 2 review: the plan's verdict schema (§2.3.5) includes causal_chain,
+    # but record_verdict only persisted `reasoning` — the LLM's causal chain
+    # was parsed and then dropped at the ledger boundary. Additive column.
+    "causal_chain": "TEXT",
 }
 _V2_EQUITY_COLUMNS = {
     "book": "TEXT",
@@ -307,13 +311,15 @@ class Ledger:
         with self._conn() as c:
             cur = c.execute(
                 """INSERT INTO llm_verdicts(ts, ticker, provider, model, direction,
-                   conviction, sentiment_score, catalysts, risks, reasoning, articles,
-                   book, horizon_days, cited_urls, hallucination_flag)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   conviction, sentiment_score, catalysts, risks, reasoning,
+                   causal_chain, articles, book, horizon_days, cited_urls,
+                   hallucination_flag)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (_now(), verdict.ticker, verdict.provider, verdict.model,
                  verdict.direction, verdict.conviction, verdict.sentiment_score,
                  json.dumps(verdict.catalysts), json.dumps(verdict.risks),
-                 verdict.reasoning, json.dumps(articles_snapshot), book,
+                 verdict.reasoning, verdict.causal_chain,
+                 json.dumps(articles_snapshot), book,
                  horizon_days, json.dumps(cited_urls or []), hallucination_flag),
             )
             return int(cur.lastrowid)
@@ -370,9 +376,15 @@ class Ledger:
             else:
                 c.execute("DELETE FROM hidden WHERE ticker=? AND book=?", (ticker, book))
 
-    def hidden_tickers(self) -> set[str]:
+    def hidden_tickers(self, book: str | None = None) -> set[str]:
+        """Hidden ticker set. With ``book``: rows hidden for that book OR
+        globally (book IS NULL — the CLI's hide path). Without: everything."""
         with self._conn() as c:
-            return {r[0] for r in c.execute("SELECT DISTINCT ticker FROM hidden")}
+            if book is None:
+                return {r[0] for r in c.execute("SELECT DISTINCT ticker FROM hidden")}
+            return {r[0] for r in c.execute(
+                "SELECT DISTINCT ticker FROM hidden WHERE book=? OR book IS NULL",
+                (book,))}
 
     def verdict_stats(self, book: str | None = None,
                       ticker: str | None = None) -> dict:

@@ -330,8 +330,9 @@ actually filtering the Today view. Tests 12→15; live E2E re-verified 5/5.
 Open observation: the launchd job has never fired (`runs = 0`) — verify
 tomorrow 13:30; RunAtLoad catch-up (NOTES idea #7) remains open.
 
-**Phase 2 — Dashboard + news-history evaluation.** ◐ *dashboard ✅ 2026-12-10;
-news-history evaluation complete, awaiting owner go-ahead.*
+**Phase 2 — Dashboard + news-history evaluation.** ◐ *dashboard ✅ 2026-12-10
+(+ review pass: 6 bugs fixed, NOTES 32–37); news-history evaluation complete,
+awaiting owner go-ahead.*
 Local web page per §3.3 — **shipped**: `run.py web` (FastAPI + plain JS, no
 build step, 127.0.0.1:8420), views Today / Book / Health / Setup over the same
 ledger; Setup writes go through the ledger (hide/notes) or the `overrides.yaml`

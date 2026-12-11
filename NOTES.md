@@ -128,9 +128,9 @@ What Phase 2 added:
   view's AUC/Brier trend) and `owner_notes` (Setup-view notes). New read
   helpers: `signals_on`, `verdicts_on`, `equity_curve`, `verdict_stats`,
   `model_run_history`. Old rows and DBs untouched (CREATE TABLE IF NOT EXISTS).
-- **Tests**: 15 → 20 (`tests/test_web.py` drives the ASGI app via httpx;
-  fastapi<0.110's TestClient is incompatible with httpx>=0.28, hence the
-  in-process wrapper).
+- **Tests**: 15 → 20 → 24 after the review pass (see below). `tests/test_web.py`
+  drives the ASGI app via httpx; fastapi<0.110's TestClient is incompatible with
+  httpx>=0.28, hence the in-process wrapper.
 - **News-history evaluation**: `NEWS_BACKTEST_EVALUATION.md`. Key empirical
   finding: Google News RSS supports keyless historical queries via
   `after:`/`before:` operators (~100 items/query cap) — a free, zero-key path
@@ -143,6 +143,67 @@ What Phase 2 added:
     knobs` on its first run; fixed by merging before constructing the Config.
     Lesson recorded because it is the classic Python rebinding trap: a dataclass
     field holding a dict aliases it; rebinding the local name does not update it.
+
+## Phase 2 review pass (2026-12-10) — technical debt / bugs / vision drift
+
+A full audit of the Phase 2 additions and the vision contract (PIVOT_PLAN §0–§3).
+Findings fixed, each with a regression test:
+
+32. **Knob writes were unvalidated**: a null/blank knob crashed the request with
+    a 500 (`int(float(None))`), and out-of-bounds values (horizon 0 → degenerate
+    labels, threshold 5.0 → gate never fires) were accepted silently. Fixed:
+    type coercion + bounds allowlist in `web.py` → 400 with a specific message;
+    validation happens BEFORE any overlay write, so a rejected request leaves
+    nothing behind.
+33. **Setup threshold knobs were silently inert (vision drift)**: gating reads
+    the LEDGER learned state (`{book}:long_threshold`), which shadows the config
+    baseline; `maybe_defend` recovery only pulls state toward baseline when
+    hit-rate is *good*. An owner raising the baseline in Setup saw no gating
+    change at all. Fixed: saving a threshold knob snaps the learned state to the
+    new baseline (explicit owner intent); the defence loop re-widens from there.
+34. **Stale model after a horizon change**: `ModelBundle` carried no horizon
+    stamp, so changing `ml.horizon_days` in Setup left the old-horizon classifier
+    serving under the new book horizon — predicting the wrong label while every
+    display said otherwise (the anti-corruption rule the whole v2 schema exists
+    for). Fixed: bundles are stamped with `horizon_days`; the pipeline forces a
+    retrain on mismatch (pre-stamp bundles retrain once, then carry the stamp).
+    Verified live: "horizon changed (None -> 21), forcing retrain".
+35. **`causal_chain` was dropped at the ledger boundary**: the plan's verdict
+    schema (§2.3.5) includes causal_chain; `news_analyst` parses it but
+    `record_verdict` persisted only `reasoning`. Fixed: additive `causal_chain`
+    column; the Today view prefers causal_chain and falls back to reasoning for
+    pre-migration rows.
+36. **Book-scoped hides were write-only**: `ledger.hide` accepts a book, but
+    `hidden_tickers()` ignored it — a book-scoped hide would have blanked the
+    ticker in EVERY book (latent while one book exists; a live bug the moment a
+    second ships — same class as NOTES #22). Fixed: `hidden_tickers(book=…)`
+    filters scoped-or-global; the brief and the Today view scope per book.
+37. **`run.py train` was a Health-trend blind spot**: it trained and saved
+    models without recording `model_runs` (the pipeline's scheduled-retrain path
+    did). Fixed via a shared `ml_model.bundle_metrics()` helper used by both.
+
+Minor hardening from the same pass: stale-cache threshold 5 → 7 calendar days
+(holiday-week false positives); `cmd_web` prints a warning when bound beyond
+loopback (the dashboard has no auth — plan §3.3 scopes it to localhost).
+
+Accepted / deferred (documented, not fixed):
+
+- **Organization inputs (plan §3.2: group/sort/pin)** — deferred: one book and a
+  handful of tickers don't justify sort/pin machinery yet; the Today table is
+  already grouped by book. Revisit when a second book or a larger universe lands.
+- **Defence EVENT log** — Health shows defence *state* (learned vs baseline),
+  not discrete events; `maybe_defend` logs warnings to the scheduler log. An
+  events table would be the honest way to trend defence frequency — defer until
+  a second book makes cross-book comparison meaningful.
+- **`_deep_merge` list aliasing** — lists are assigned by reference into the
+  merged config; nothing mutates them in place today, but an in-place mutation
+  of `cfg.raw` lists would corrupt `_DEFAULTS` across loads in one process.
+  Watch item; deep-copying lists in the merge is the eventual fix.
+- **Theme rollup bullish count** uses the config baseline threshold while gating
+  uses learned state (informational display only; consistent with the pipeline).
+
+Tests: 20 → 24 (17 learning + 7 web), all passing; live-verified against the
+real ledger (400s, state snap, horizon re-stamp, causal-chain fallback).
 
 ## Bugs fixed in the Phase 1 review
 

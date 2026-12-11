@@ -40,7 +40,8 @@ from .feedback import resolve_llm_verdicts, update_fusion_weights
 from .fusion import FusionState, fuse
 from .instruments import _business_days_ahead, make_instrument
 from .ledger import Ledger
-from .ml_model import ModelBundle, predict_forward_return, predict_up_probability, train_ticker_model
+from .ml_model import (ModelBundle, bundle_metrics, predict_forward_return,
+                       predict_up_probability, train_ticker_model)
 from .news_analyst import NewsAnalyst
 from .risk import maybe_defend
 
@@ -115,6 +116,20 @@ class Pipeline:
         retrain_every = max(int(book.get("learning.retrain_every", 5)), 1)
         should_train = (not path.exists()
                         or run_count % retrain_every == 0)
+        if not should_train and path.exists():
+            # Horizon anti-corruption: a bundle trained at a different horizon
+            # predicts a different label — never serve it under a new book
+            # horizon (e.g. after the owner edits ml.horizon_days in Setup).
+            # Pre-stamp bundles (horizon_days None) retrain once, then carry
+            # the stamp.
+            try:
+                saved_horizon = getattr(ModelBundle.load(path), "horizon_days", None)
+            except Exception:  # noqa: BLE001
+                saved_horizon = None
+            if saved_horizon != book.horizon_days:
+                log.info("%s/%s: horizon changed (%s -> %s), forcing retrain",
+                         book.name, ticker, saved_horizon, book.horizon_days)
+                should_train = True
         if should_train:
             bundle = train_ticker_model(df, book.cfg, ticker,
                                         horizon=book.horizon_days)
@@ -123,12 +138,10 @@ class Pipeline:
                 log.info("%s/%s: model trained (val metrics: %s)",
                          book.name, ticker, bundle.metrics)
                 # Audit trail for the Health view's AUC/Brier trend.
-                metrics = dict(bundle.metrics or {})
-                if bundle.magnitude is not None:
-                    metrics["magnitude"] = dict(bundle.magnitude.metrics or {})
                 self.ledger.record_model_run(
                     book=book.name, ticker=ticker,
-                    horizon_days=book.horizon_days, metrics=metrics)
+                    horizon_days=book.horizon_days,
+                    metrics=bundle_metrics(bundle))
                 return bundle
         if path.exists():
             return ModelBundle.load(path)

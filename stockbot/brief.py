@@ -40,9 +40,12 @@ def render_brief(report, pipeline) -> str:
     book_names = list(pipeline.books.keys())
     for book_name in book_names:
         book = pipeline.books[book_name]
+        # Per-book hide scope (book-scoped hides apply to their book; CLI
+        # hides with book=NULL are global and apply everywhere).
+        hidden_book = pipeline.ledger.hidden_tickers(book=book_name)
         rows = [r for r in report.rows
                 if r.get("book") == book_name and r.get("status") != "book"
-                and r.get("ticker") not in hidden]
+                and r.get("ticker") not in hidden_book]
         book_rows = [r for r in report.rows
                      if r.get("book") == book_name and r.get("status") == "book"]
         equity = book_rows[0]["equity"] if book_rows else float("nan")

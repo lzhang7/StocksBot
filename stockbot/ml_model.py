@@ -51,6 +51,11 @@ class ModelBundle:
     trained_at: str
     metrics: dict
     magnitude: "MagnitudeBundle | None" = None
+    # Horizon anti-corruption stamp: the classifier predicts P(up within
+    # horizon); serving a model trained at horizon X under book horizon Y
+    # would silently predict the wrong label. The pipeline forces a retrain
+    # on mismatch. Pre-stamp bundles load with this = None (getattr-safe).
+    horizon_days: int | None = None
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -203,6 +208,7 @@ def train_ticker_model(df: pd.DataFrame, cfg, ticker: str,
         trained_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         metrics=metrics,
         magnitude=mag,
+        horizon_days=int(horizon),
     )
     return bundle
 
@@ -218,6 +224,15 @@ def predict_forward_return(mag: MagnitudeBundle, df: pd.DataFrame) -> float:
     if not np.isfinite(pred):
         return 0.0
     return pred
+
+
+def bundle_metrics(bundle: ModelBundle) -> dict:
+    """Flatten a bundle's validation metrics (binary head + magnitude head)
+    into one JSON-safe dict for the ledger's model_runs audit trail."""
+    metrics = dict(bundle.metrics or {})
+    if bundle.magnitude is not None:
+        metrics["magnitude"] = dict(bundle.magnitude.metrics or {})
+    return metrics
 
 
 def predict_up_probability(bundle: ModelBundle, df: pd.DataFrame) -> tuple[float, pd.DataFrame]:

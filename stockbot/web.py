@@ -20,6 +20,7 @@ default — anything beyond localhost is out of scope (plan §3.3).
 
 from __future__ import annotations
 
+import json
 import logging
 import time
 from datetime import date
@@ -64,6 +65,38 @@ _KNOB_TYPES: dict[str, type] = {
     "news.max_articles_per_ticker": int,
 }
 
+# Sanity bounds for owner-editable knobs (Phase 2 review): the Setup view must
+# not be able to write values that break the pipeline (horizon 0 → degenerate
+# labels, negative windows → empty queries, thresholds outside [-1, 1] → gate
+# never fires / always fires).
+_KNOB_BOUNDS: dict[str, tuple[float, float]] = {
+    "ml.horizon_days": (1, 2000),
+    "ml.target_quantile": (0.05, 0.95),
+    "fusion.long_threshold": (-1.0, 1.0),
+    "fusion.short_threshold": (-1.0, 1.0),
+    "fusion.min_ml_probability": (0.0, 1.0),
+    "risk.risk_fraction_per_trade": (0.0, 1.0),
+    "risk.stop_fraction": (0.0, 1.0),
+    "risk.hitrate_floor": (0.0, 1.0),
+    "risk.hitrate_window": (1, 10000),
+    "risk.threshold_widening_step": (0.0, 1.0),
+    "risk.max_threshold": (0.0, 1.0),
+    "learning.weight_lr": (0.0, 1.0),
+    "learning.retrain_every": (1, 1000),
+    "news.recency_days": (0, 3650),
+    "news.fallback_recency_days": (0, 3650),
+    "news.max_articles_per_ticker": (1, 200),
+}
+
+# Threshold knobs whose effective value lives in LEDGER learned state, not the
+# config baseline (pipeline._load_state prefers `{book}:long_threshold`). When
+# the owner edits a baseline via Setup, the learned state is snapped to it —
+# otherwise the knob would be silently ignored by the gate (review finding).
+_STATE_SNAP_KNOBS = {
+    "fusion.long_threshold": "long_threshold",
+    "fusion.short_threshold": "short_threshold",
+}
+
 
 def _coerce_knob(dotted: str, value: Any) -> Any:
     t = _KNOB_TYPES.get(dotted)
@@ -83,7 +116,6 @@ def _json_list(raw: Any) -> list:
     if not raw:
         return []
     try:
-        import json
         val = json.loads(raw) if isinstance(raw, str) else raw
         return val if isinstance(val, list) else []
     except Exception:  # noqa: BLE001
@@ -139,7 +171,6 @@ def create_app(cfg_path: str | Path | None = None) -> FastAPI:
         c = cfg()
         books = load_books(c)
         ledger = Ledger(c.db_path)
-        hidden = ledger.hidden_tickers()
         day = date.today().isoformat()
         out: dict[str, Any] = {
             "day": day,
@@ -147,6 +178,9 @@ def create_app(cfg_path: str | Path | None = None) -> FastAPI:
             "books": [],
         }
         for name, book in books.items():
+            # Per-book hide scope: rows hidden for THIS book or globally
+            # (book IS NULL). A book-scoped hide must not blank other books.
+            hidden = ledger.hidden_tickers(book=name)
             latest: dict[str, dict] = {}
             for s in ledger.signals_on(day, book=name):
                 latest[s["ticker"]] = s  # oldest first -> last wins
@@ -182,7 +216,8 @@ def create_app(cfg_path: str | Path | None = None) -> FastAPI:
                         "direction": v["direction"],
                         "conviction": v["conviction"],
                         "sentiment_score": v["sentiment_score"],
-                        "causal_chain": v["reasoning"] or "",
+                        "causal_chain": v["causal_chain"] or v["reasoning"] or "",
+                        "reasoning": v["reasoning"] or "",
                         "catalysts": _json_list(v["catalysts"]),
                         "risks": _json_list(v["risks"]),
                         "provider": v["provider"],
@@ -310,7 +345,9 @@ def create_app(cfg_path: str | Path | None = None) -> FastAPI:
                 if cache.get("last_date"):
                     try:
                         age = (today - date.fromisoformat(cache["last_date"])).days
-                        stale = age > 5  # >5 calendar days: weekend-proof enough
+                        # >7 calendar days: survives a long holiday week
+                        # (e.g. Christmas break + weekend) without false alarms.
+                        stale = age > 7
                         if stale:
                             warnings.append(f"{name}/{ticker}: cached data stale "
                                             f"(last bar {cache['last_date']})")
@@ -457,11 +494,36 @@ def create_app(cfg_path: str | Path | None = None) -> FastAPI:
         unknown = [k for k in updates if k not in _KNOB_TYPES]
         if unknown:
             raise HTTPException(400, f"knobs not owner-editable: {unknown}")
+        # Coerce + bounds-check BEFORE writing anything: a rejected request
+        # must not leave a half-applied overlay behind.
+        coerced: dict[str, Any] = {}
+        problems: list[str] = []
+        for dotted, value in updates.items():
+            try:
+                cv = _coerce_knob(dotted, value)
+            except (TypeError, ValueError):
+                problems.append(f"{dotted}: cannot read {value!r} as a number")
+                continue
+            lo, hi = _KNOB_BOUNDS.get(dotted, (None, None))
+            if cv is None or (lo is not None and not (lo <= cv <= hi)):
+                problems.append(f"{dotted}: {value!r} outside [{lo}, {hi}]")
+                continue
+            coerced[dotted] = cv
+        if problems:
+            raise HTTPException(400, "; ".join(problems))
         ov = load_overrides(overrides_path())
         book_ov = ov.setdefault("books", {}).setdefault(book_name, {})
-        for dotted, value in updates.items():
-            apply_dotted_update(book_ov, dotted, _coerce_knob(dotted, value))
+        for dotted, value in coerced.items():
+            apply_dotted_update(book_ov, dotted, value)
         save_overrides(overrides_path(), ov)
+        # Threshold knobs: the gate reads LEDGER learned state, which shadows
+        # the config baseline (pipeline._load_state). Snap the learned state
+        # to the owner's new baseline so the knob takes effect immediately;
+        # the defence loop re-widens from there if hit-rate degrades.
+        ledger = Ledger(cfg().db_path)
+        for dotted, state_key in _STATE_SNAP_KNOBS.items():
+            if dotted in coerced:
+                ledger.set_state(f"{book_name}:{state_key}", coerced[dotted])
         return {"ok": True, "overrides": ov}
 
     return app

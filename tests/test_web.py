@@ -189,6 +189,58 @@ def test_book_and_health():
     assert any("no cached market data" in w for w in health["warnings"])
 
 
+def test_knob_validation_and_state_snap():
+    """Review fixes: null/out-of-bounds knobs must 400 (never 500), and a
+    threshold knob edit must snap the LEDGER learned state so the gate honours
+    it immediately (the baseline alone is shadowed by learned state)."""
+    client, _, led = _client()
+    # Seed learned state as a live pipeline run would.
+    led.set_state("core:long_threshold", 0.35)
+    led.set_state("core:short_threshold", -0.35)
+
+    # Null / out-of-bounds values are rejected with 400, nothing written.
+    assert client.post("/api/book-config", json={
+        "book": "core", "updates": {"ml.horizon_days": None}}).status_code == 400
+    assert client.post("/api/book-config", json={
+        "book": "core", "updates": {"ml.horizon_days": 0}}).status_code == 400
+    assert client.post("/api/book-config", json={
+        "book": "core", "updates": {"fusion.long_threshold": 5.0}}).status_code == 400
+    assert client.post("/api/book-config", json={
+        "book": "core", "updates": {"risk.hitrate_window": 0}}).status_code == 400
+
+    # Valid threshold edit -> overrides AND learned state snapped.
+    r = client.post("/api/book-config", json={
+        "book": "core", "updates": {"fusion.long_threshold": 0.55,
+                                     "fusion.short_threshold": -0.60}})
+    assert r.status_code == 200
+    assert led.get_state("core:long_threshold", None) == 0.55
+    assert led.get_state("core:short_threshold", None) == -0.60
+    health = client.get("/api/health").json()
+    assert health["books"][0]["fusion"]["long_learned"] == 0.55
+    assert health["books"][0]["fusion"]["short_learned"] == -0.60
+
+
+def test_causal_chain_persisted():
+    """Review fix: the plan's verdict schema (§2.3.5) causal_chain must
+    survive the ledger boundary — it used to be parsed then dropped."""
+    client, _, led = _client()
+    v = NewsVerdict(ticker="SPY", direction="buy", conviction=0.8,
+                    sentiment_score=0.5, causal_chain="rates down -> equities up",
+                    reasoning="full reasoning text")
+    vid = led.record_verdict(v, [{"title": "a"}], book="core", horizon_days=21)
+    today = client.get("/api/today").json()
+    verdict = today["books"][0]["rows"][0]["verdict"]
+    assert verdict is not None
+    assert verdict["causal_chain"] == "rates down -> equities up"
+    assert verdict["reasoning"] == "full reasoning text"
+    # Pre-migration rows (causal_chain NULL) fall back to reasoning client-side.
+    with led._conn() as c:
+        c.execute("UPDATE llm_verdicts SET causal_chain=NULL WHERE id=?", (vid,))
+    today = client.get("/api/today").json()
+    verdict = today["books"][0]["rows"][0]["verdict"]
+    assert verdict["causal_chain"] == "full reasoning text"
+
+
 def test_notes_crud():
     client, _, _ = _client()
     r = client.post("/api/notes", json={"book": "core", "ticker": "spy",
@@ -214,6 +266,10 @@ if __name__ == "__main__":
     print("test_today_signals_verdicts_hidden: OK")
     test_book_and_health()
     print("test_book_and_health: OK")
+    test_knob_validation_and_state_snap()
+    print("test_knob_validation_and_state_snap: OK")
+    test_causal_chain_persisted()
+    print("test_causal_chain_persisted: OK")
     test_notes_crud()
     print("test_notes_crud: OK")
     print("all web tests passed")

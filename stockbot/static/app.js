@@ -111,7 +111,7 @@ async function loadToday() {
 
     if (book.hidden_tickers && book.hidden_tickers.length) {
       html += `<div class="chips">hidden: ` + book.hidden_tickers.map(t =>
-        `<span class="chip">${esc(t)} <button title="unhide" onclick="unhideTicker('${esc(t)}')">✕</button></span>`).join("") + `</div>`;
+        `<span class="chip">${esc(t)} <button title="unhide" onclick="unhideTicker('${esc(t)}','${esc(book.name)}')">✕</button></span>`).join("") + `</div>`;
     }
 
     const visible = book.rows.filter(r => !r.hidden);
@@ -126,7 +126,7 @@ async function loadToday() {
         const v = r.verdict;
         const combined = r.combined;
         const clears = combined !== null && combined >= thr.long_learned;
-        const chain = v && v.causal_chain ? esc(String(v.causal_chain).slice(0, 90)) : "—";
+        const chain = v ? esc(String(v.causal_chain || v.reasoning || "").slice(0, 90)) || "—" : "—";
         html += `<tr class="clickable" onclick="toggleDetail('d-${esc(book.name)}-${esc(r.ticker)}')">
           <td><strong>${esc(r.ticker)}</strong> ${(r.themes || []).map(t => `<span class="tag">${esc(t)}</span>`).join("")}</td>
           <td class="num">${num(r.ml_p_up)}</td>
@@ -169,8 +169,10 @@ function verdictDetail(v, r) {
   if (!v) return `<span class="muted">No LLM verdict recorded for ${esc(r.ticker)} today.</span>`;
   const list = arr => (arr && arr.length) ? `<ul style="margin:4px 0">${arr.map(x => `<li>${esc(String(x).slice(0, 200))}</li>`).join("")}</ul>` : `<span class="muted">none</span>`;
   const urls = (v.cited_urls || []).map(u => `<li><a href="${esc(u)}" target="_blank" rel="noopener">${esc(u)}</a></li>`).join("");
+  const reasoningBlock = (v.reasoning && v.reasoning !== v.causal_chain)
+    ? `<p style="margin:8px 0 2px"><strong>reasoning</strong></p><div class="chain">${esc(v.reasoning)}</div>` : "";
   return `<div class="grid" style="grid-template-columns:1fr 1fr">
-    <div><strong>causal chain / reasoning</strong><div class="chain">${esc(v.causal_chain || "—")}</div>
+    <div><strong>causal chain</strong><div class="chain">${esc(v.causal_chain || "—")}</div>${reasoningBlock}
       <p style="margin:8px 0 2px"><strong>catalysts</strong></p>${list(v.catalysts)}
       <p style="margin:8px 0 2px"><strong>risks</strong></p>${list(v.risks)}</div>
     <div><p style="margin:0 0 2px"><strong>cited sources</strong></p>${urls ? `<ul style="margin:4px 0">${urls}</ul>` : `<span class="muted">none</span>`}
@@ -192,9 +194,9 @@ async function hideTicker(ticker, book) {
     loadToday();
   } catch (e) { toast("hide failed: " + e.message, true); }
 }
-async function unhideTicker(ticker) {
+async function unhideTicker(ticker, book) {
   try {
-    await api("/api/unhide", {method: "POST", body: JSON.stringify({ticker})});
+    await api("/api/unhide", {method: "POST", body: JSON.stringify({ticker, book: book || null})});
     toast(`unhidden ${ticker}`);
     loadToday(); loadSetup();
   } catch (e) { toast("unhide failed: " + e.message, true); }
@@ -434,8 +436,13 @@ async function saveKnobs(bookName) {
   for (const dotted of setupData.knob_allowlist) {
     const el = document.getElementById(`knob-${bookName}-${dotted.replace(/\./g, "__")}`);
     if (!el) continue;
-    updates[dotted] = el.type === "checkbox" ? el.checked : (el.value === "" ? null : Number(el.value));
+    if (el.type === "checkbox") { updates[dotted] = el.checked; continue; }
+    // Empty inputs are skipped, never sent as null — the server 400s them
+    // (bounds check) and a blank field must not clobber a knob.
+    if (el.value.trim() === "") continue;
+    updates[dotted] = Number(el.value);
   }
+  if (!Object.keys(updates).length) { toast("nothing to save", true); return; }
   try {
     await api("/api/book-config", {method: "POST", body: JSON.stringify({book: bookName, updates})});
     toast(`saved ${Object.keys(updates).length} knob(s) for book '${bookName}'`);
