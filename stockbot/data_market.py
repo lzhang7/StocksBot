@@ -62,3 +62,28 @@ class MarketData:
     def latest_close(self, ticker: str) -> float:
         df = self.fetch_history(ticker)
         return float(df["Close"].iloc[-1])
+
+    def cached_history(self, ticker: str) -> pd.DataFrame:
+        """Read-only cache access — NO network. Used by the dashboard so the
+        local page never triggers yfinance fetches on its own."""
+        return self._load_cache(ticker)
+
+    def cache_info(self, ticker: str) -> dict:
+        """Freshness metadata for the Health view: file mtime, row count and
+        the date of the last cached bar."""
+        import time as _time
+        p = self._cache_path(ticker)
+        if not p.exists():
+            return {"exists": False, "rows": 0, "last_date": None, "mtime": None}
+        st = p.stat()
+        rows, last_date = 0, None
+        try:
+            df = self._load_cache(ticker)
+            rows = len(df)
+            if rows:
+                last_date = str(df.index[-1].date())
+        except Exception:  # noqa: BLE001
+            pass
+        return {"exists": True, "rows": rows, "last_date": last_date,
+                "mtime": _time.strftime("%Y-%m-%dT%H:%M:%S",
+                                        _time.localtime(st.st_mtime))}

@@ -122,6 +122,13 @@ class Pipeline:
                 bundle.save(path)
                 log.info("%s/%s: model trained (val metrics: %s)",
                          book.name, ticker, bundle.metrics)
+                # Audit trail for the Health view's AUC/Brier trend.
+                metrics = dict(bundle.metrics or {})
+                if bundle.magnitude is not None:
+                    metrics["magnitude"] = dict(bundle.magnitude.metrics or {})
+                self.ledger.record_model_run(
+                    book=book.name, ticker=ticker,
+                    horizon_days=book.horizon_days, metrics=metrics)
                 return bundle
         if path.exists():
             return ModelBundle.load(path)

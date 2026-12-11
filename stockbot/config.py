@@ -82,6 +82,7 @@ _DEFAULTS: dict[str, Any] = {
         "commission_per_contract": 0.65,
     },
     "backtest": {"days": 252, "history_period": "5y"},
+    "web": {"host": "127.0.0.1", "port": 8420},
 }
 
 
@@ -99,6 +100,10 @@ def _deep_merge(base: dict, override: dict) -> dict:
 class Config:
     raw: dict = field(default_factory=dict)
     root: Path = field(default_factory=Path.cwd)
+    # Machine-managed overlay written by the web dashboard Setup view
+    # (universe + knobs). Deep-merged ON TOP of config.yaml, which stays
+    # the commented, human-owned source. None when no overrides exist yet.
+    overrides_path: Path | None = None
 
     def __getitem__(self, key: str) -> Any:
         return self.raw[key]
@@ -140,8 +145,47 @@ def load_config(path: str | Path | None = None) -> Config:
     if user_raw and "universe" in user_raw and "books" not in user_raw:
         from .books import migrate_legacy_config
         user_raw = {**user_raw, "books": migrate_legacy_config(user_raw)}
+    # Owner overlay (dashboard Setup writes): sits next to the active config
+    # file and deep-merges on top — machine-managed, comment-free by design.
+    ov_path = cfg_path.resolve().parent / "overrides.yaml"
+    has_overlay = ov_path.exists()
     raw = _deep_merge(_DEFAULTS, user_raw)
+    if has_overlay:
+        raw = _deep_merge(raw, load_overrides(ov_path))
     cfg = Config(raw=raw, root=root)
+    cfg.overrides_path = ov_path if has_overlay else None
     cfg.data_dir.mkdir(parents=True, exist_ok=True)
     cfg.db_path.parent.mkdir(parents=True, exist_ok=True)
     return cfg
+
+
+def load_overrides(path: Path) -> dict:
+    """Read the machine-managed overrides overlay ({} when absent)."""
+    path = Path(path)
+    if not path.exists():
+        return {}
+    with open(path, "r", encoding="utf-8") as f:
+        return yaml.safe_load(f) or {}
+
+
+def save_overrides(path: Path, data: dict) -> None:
+    """Write the overrides overlay atomically (tmp + rename)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(".yaml.tmp")
+    with open(tmp, "w", encoding="utf-8") as f:
+        yaml.safe_dump(data, f, sort_keys=False, default_flow_style=False)
+    tmp.replace(path)
+
+
+def apply_dotted_update(raw: dict, dotted: str, value: Any) -> None:
+    """Set ``raw[a][b][c] = value`` from a dotted path, creating dicts."""
+    node = raw
+    parts = dotted.split(".")
+    for part in parts[:-1]:
+        nxt = node.get(part)
+        if not isinstance(nxt, dict):
+            nxt = {}
+            node[part] = nxt
+        node = nxt
+    node[parts[-1]] = value

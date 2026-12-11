@@ -109,6 +109,41 @@ Test suite: 12 → 15 (all passing). Live E2E re-verified 5/5 after the changes;
 appears in the log then. This is the concrete motivation for NOTES idea #7
 (RunAtLoad catch-up), which remains open.
 
+## Phase 2 — dashboard + news-history evaluation (2026-12-10)
+
+What Phase 2 added:
+
+- **Web dashboard** (`stockbot/web.py` + `stockbot/static/`): FastAPI + plain
+  JS, same-origin, no build step, binds 127.0.0.1 (plan §3.3). Views:
+  Today / Book / Health / Setup, all reading the same SQLite ledger. CLI:
+  `run.py web [--host] [--port]` (default 8420; `web.host`/`web.port`).
+- **`overrides.yaml` overlay** (`config.load_config`): machine-managed layer
+  deep-merged ON TOP of the commented config.yaml — the dashboard Setup view's
+  write path for universe + knobs. Gitignored. Write discipline held: hide/notes
+  go through the same Ledger tables as the CLI; signal/equity rows stay owned
+  by the pipeline. Knob writes are allowlisted (`web._KNOB_TYPES`) — the page
+  is not an arbitrary config-write hole.
+- **Ledger v2.1 (additive)**: `model_runs` (training-metric audit trail —
+  pipeline records walk-forward metrics on every retrain; powers the Health
+  view's AUC/Brier trend) and `owner_notes` (Setup-view notes). New read
+  helpers: `signals_on`, `verdicts_on`, `equity_curve`, `verdict_stats`,
+  `model_run_history`. Old rows and DBs untouched (CREATE TABLE IF NOT EXISTS).
+- **Tests**: 15 → 20 (`tests/test_web.py` drives the ASGI app via httpx;
+  fastapi<0.110's TestClient is incompatible with httpx>=0.28, hence the
+  in-process wrapper).
+- **News-history evaluation**: `NEWS_BACKTEST_EVALUATION.md`. Key empirical
+  finding: Google News RSS supports keyless historical queries via
+  `after:`/`before:` operators (~100 items/query cap) — a free, zero-key path
+  to a true news-leg backtest. Awaiting owner go-ahead before building.
+
+31. **`load_config` overlay merge was silently dead**: the overrides merge was
+    assigned to the local `raw` name AFTER `Config(raw=raw, ...)` captured it,
+    so `cfg.raw` never saw the overlay — universe/knob writes via the dashboard
+    appeared to succeed but had no effect. Caught by `test_setup_universe_and_
+    knobs` on its first run; fixed by merging before constructing the Config.
+    Lesson recorded because it is the classic Python rebinding trap: a dataclass
+    field holding a dict aliases it; rebinding the local name does not update it.
+
 ## Bugs fixed in the Phase 1 review
 
 15. `test_verdict_dedupe` hardcoded `today = "2026-12-06"` while

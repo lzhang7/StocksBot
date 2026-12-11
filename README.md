@@ -45,6 +45,7 @@ python run.py run              # full daily cycle in SHADOW mode + daily brief
 python run.py report           # per-book performance + learned parameters
 python run.py state            # per-book fusion weights/thresholds
 python run.py hide SPY         # owner hide-list (buy/sell happens outside)
+python run.py web              # local dashboard: Today / Book / Health / Setup
 
 ./scripts/install_scheduler.sh  # optional: run daily automatically (launchd)
 ```
@@ -119,7 +120,31 @@ fetch news (yfinance + Yahoo RSS + Google News search; 7d→28d recency window)
 Every run writes `data/reports/daily_YYYY-MM-DD.md`: signal table per book
 (deterministic math beside LLM reasoning), open positions with target/deadline,
 theme rollup rows, veto reasons, and learned state. Zero dependencies, readable
-in any editor. The Phase 2 web dashboard will read the same SQLite ledger.
+in any editor.
+
+## Web dashboard (Phase 2)
+
+`python run.py web` serves a local single-page dashboard (FastAPI + plain JS,
+same-origin, no build step) on **127.0.0.1:8420** by default (`web.host` /
+`web.port` in config, or `--host`/`--port`). Four views, all reading the same
+SQLite ledger as the CLI:
+
+- **Today** — per-ticker signal table: P(up), combined vs threshold, action +
+  veto reason, target/deadline, LLM direction/conviction, causal chain, cited
+  sources (click a row to expand), theme rollup, hide buttons.
+- **Book** — open positions with target progress and days-held vs horizon,
+  resolved history with exit reasons, equity curve sparkline.
+- **Health** — per-book fusion state vs baseline (defence badge), rolling
+  hit-rate vs floor, cache freshness per ticker, model AUC/Brier trend from
+  training history, verdict counts (incl. hallucination flags), warnings.
+- **Setup** — universe editor (add/remove tickers + themes), per-book knobs
+  (horizon, thresholds, risk fraction, …), hide list, owner notes.
+
+Write discipline (plan §3.3): the page never writes state the CLI doesn't own.
+Hide/notes go through the same ledger tables as `run.py hide`; universe and
+knob changes go to `overrides.yaml` — a machine-managed overlay deep-merged
+**on top of** the commented `config.yaml` (gitignored). Signal/equity rows stay
+owned by the pipeline.
 
 ## Daily scheduling (macOS)
 
@@ -180,10 +205,14 @@ stockbot/
 │   ├── backtest.py        # walk-forward backtest (shared gate)
 │   ├── brief.py           # daily markdown brief
 │   ├── pipeline.py        # per-book orchestration
+│   ├── web.py             # Phase 2 dashboard API (FastAPI)
+│   ├── static/            # dashboard front-end (plain JS, no build step)
 │   └── cli.py             # argparse commands
 ├── scripts/
 │   └── install_scheduler.sh
 ├── tests/
-│   └── test_learning.py   # unit tests (python3 tests/test_learning.py)
+│   ├── test_learning.py   # unit tests (python3 tests/test_learning.py)
+│   └── test_web.py        # dashboard API tests (python3 tests/test_web.py)
+├── overrides.yaml          # machine-managed config overlay (gitignored)
 └── data/                  # caches, models, ledger.db, reports/, scheduler.log
 ```

@@ -330,9 +330,16 @@ actually filtering the Today view. Tests 12→15; live E2E re-verified 5/5.
 Open observation: the launchd job has never fired (`runs = 0`) — verify
 tomorrow 13:30; RunAtLoad catch-up (NOTES idea #7) remains open.
 
-**Phase 2 — Dashboard + news-history evaluation.**
-Local web page per §3.3 (views: Today / Book / Health / Setup). Evaluate archived
-news sources for a true news-leg backtest (owner go-ahead needed; free tiers first).
+**Phase 2 — Dashboard + news-history evaluation.** ◐ *dashboard ✅ 2026-12-10;
+news-history evaluation complete, awaiting owner go-ahead.*
+Local web page per §3.3 — **shipped**: `run.py web` (FastAPI + plain JS, no
+build step, 127.0.0.1:8420), views Today / Book / Health / Setup over the same
+ledger; Setup writes go through the ledger (hide/notes) or the `overrides.yaml`
+overlay (universe/knobs), never around the CLI's ownership. Archived-news
+evaluation: `NEWS_BACKTEST_EVALUATION.md` — Google News RSS keyless historical
+queries verified working (`after:`/`before:`, ~100 items/query cap); Finnhub
+free tier (1y company news) and GDELT (free, strict rate limits) as secondary
+sources. **Owner go-ahead needed** before adapters/harness are built.
 
 **Phase 3 — Extensions, picked by observed edge.**
 - Months-scale (2mo+) book — the architecture already supports it as config.

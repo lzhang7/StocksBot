@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>stockbot — dashboard</title>
+<link rel="stylesheet" href="/static/style.css">
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><text y='13' font-size='13'>📈</text></svg>">
+</head>
+<body>
+<header>
+  <h1>stockbot <span class="sub">generalized stock prediction platform</span></h1>
+  <nav id="tabs">
+    <button data-tab="today" class="active">Today</button>
+    <button data-tab="book">Book</button>
+    <button data-tab="health">Health</button>
+    <button data-tab="setup">Setup</button>
+  </nav>
+  <span id="status" class="muted"></span>
+</header>
+<main>
+  <section id="view-today" class="view active"></section>
+  <section id="view-book" class="view"></section>
+  <section id="view-health" class="view"></section>
+  <section id="view-setup" class="view"></section>
+</main>
+<div id="toast" class="toast hidden"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>

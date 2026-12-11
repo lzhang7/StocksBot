@@ -82,8 +82,25 @@ CREATE TABLE IF NOT EXISTS hidden (
     book TEXT,
     note TEXT
 );
+CREATE TABLE IF NOT EXISTS model_runs (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    book TEXT,
+    ticker TEXT NOT NULL,
+    horizon_days INTEGER,
+    metrics TEXT NOT NULL          -- JSON: validation metrics (binary head + magnitude)
+);
+CREATE TABLE IF NOT EXISTS owner_notes (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    book TEXT,
+    ticker TEXT NOT NULL,
+    note_date TEXT,
+    text TEXT NOT NULL
+);
 CREATE INDEX IF NOT EXISTS idx_signals_ticker ON signals(ticker, status);
 CREATE INDEX IF NOT EXISTS idx_signals_ts ON signals(ts);
+CREATE INDEX IF NOT EXISTS idx_model_runs_ticker ON model_runs(ticker, book);
 """
 
 # v2 indexes — created AFTER migration so they exist on both fresh and
@@ -356,3 +373,126 @@ class Ledger:
     def hidden_tickers(self) -> set[str]:
         with self._conn() as c:
             return {r[0] for r in c.execute("SELECT DISTINCT ticker FROM hidden")}
+
+    def verdict_stats(self, book: str | None = None,
+                      ticker: str | None = None) -> dict:
+        """LLM-verdict counts for the Health view: total, hallucination-flagged,
+        resolved (outcome known) vs pending."""
+        with self._conn() as c:
+            sql = ("SELECT COUNT(*) total, "
+                   "SUM(CASE WHEN hallucination_flag=1 THEN 1 ELSE 0 END) flagged, "
+                   "SUM(CASE WHEN resolved_direction IS NOT NULL THEN 1 ELSE 0 END) resolved "
+                   "FROM llm_verdicts")
+            where, args = [], []
+            if book is not None:
+                where.append("book=?"); args.append(book)
+            if ticker is not None:
+                where.append("ticker=?"); args.append(ticker)
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            row = c.execute(sql, args).fetchone()
+        return {k: (row[k] or 0) for k in ("total", "flagged", "resolved")} | {
+            "pending": (row["total"] or 0) - (row["resolved"] or 0)}
+
+    # ---------------- model training history (Phase 2 Health view) ---------------- #
+
+    def record_model_run(self, *, book: str | None, ticker: str,
+                         horizon_days: int | None, metrics: dict) -> int:
+        """Append one row of walk-forward validation metrics per training.
+
+        The Health view trends AUC/Brier over time from this table; the joblib
+        bundles remain the prediction source, this is the audit trail."""
+        with self._conn() as c:
+            cur = c.execute(
+                "INSERT INTO model_runs(ts, book, ticker, horizon_days, metrics)"
+                " VALUES (?,?,?,?,?)",
+                (_now(), book, ticker, horizon_days, json.dumps(metrics)))
+            return int(cur.lastrowid)
+
+    def model_run_history(self, ticker: str | None = None,
+                          book: str | None = None, limit: int = 60) -> list[dict]:
+        with self._conn() as c:
+            sql = "SELECT * FROM model_runs"
+            where, args = [], []
+            if ticker is not None:
+                where.append("ticker=?"); args.append(ticker)
+            if book is not None:
+                where.append("book=?"); args.append(book)
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY id DESC LIMIT ?"
+            args.append(limit)
+            rows = [dict(r) for r in c.execute(sql, args)]
+        for r in rows:
+            try:
+                r["metrics"] = json.loads(r["metrics"])
+            except json.JSONDecodeError:
+                r["metrics"] = {}
+        return rows
+
+    # ---------------- owner notes (Phase 2 Setup view; plan §3.2) ---------------- #
+
+    def add_note(self, *, book: str | None, ticker: str, note_date: str,
+                 text: str) -> int:
+        with self._conn() as c:
+            cur = c.execute(
+                "INSERT INTO owner_notes(ts, book, ticker, note_date, text)"
+                " VALUES (?,?,?,?,?)", (_now(), book, ticker, note_date, text))
+            return int(cur.lastrowid)
+
+    def list_notes(self, book: str | None = None, ticker: str | None = None,
+                   limit: int = 200) -> list[dict]:
+        with self._conn() as c:
+            sql = "SELECT * FROM owner_notes"
+            where, args = [], []
+            if book is not None:
+                where.append("book=?"); args.append(book)
+            if ticker is not None:
+                where.append("ticker=?"); args.append(ticker)
+            if where:
+                sql += " WHERE " + " AND ".join(where)
+            sql += " ORDER BY id DESC LIMIT ?"
+            args.append(limit)
+            return [dict(r) for r in c.execute(sql, args)]
+
+    def delete_note(self, note_id: int) -> None:
+        with self._conn() as c:
+            c.execute("DELETE FROM owner_notes WHERE id=?", (note_id,))
+
+    # ---------------- dashboard read helpers ---------------- #
+
+    def signals_on(self, day: str, book: str | None = None) -> list[dict]:
+        """All signal rows recorded on `day` (ISO date), oldest first."""
+        with self._conn() as c:
+            sql = "SELECT * FROM signals WHERE substr(ts,1,10)=?"
+            args: list = [day]
+            if book is not None:
+                sql += " AND (book=? OR (book IS NULL AND ?='options_v1'))"
+                args += [book, book]
+            sql += " ORDER BY id ASC"
+            return [dict(r) for r in c.execute(sql, args)]
+
+    def verdicts_on(self, day: str, ticker: str | None = None,
+                    book: str | None = None) -> list[dict]:
+        """All LLM verdicts recorded on `day` (ISO date), oldest first."""
+        with self._conn() as c:
+            sql = "SELECT * FROM llm_verdicts WHERE substr(ts,1,10)=?"
+            args: list = [day]
+            if ticker is not None:
+                sql += " AND ticker=?"; args.append(ticker)
+            if book is not None:
+                sql += " AND book=?"; args.append(book)
+            sql += " ORDER BY id ASC"
+            return [dict(r) for r in c.execute(sql, args)]
+
+    def equity_curve(self, book: str | None = None, limit: int = 200) -> list[dict]:
+        with self._conn() as c:
+            if book is None:
+                rows = [dict(r) for r in c.execute(
+                    "SELECT ts, equity, book FROM equity_curve ORDER BY rowid DESC LIMIT ?",
+                    (limit,))]
+            else:
+                rows = [dict(r) for r in c.execute(
+                    "SELECT ts, equity, book FROM equity_curve WHERE book=?"
+                    " ORDER BY rowid DESC LIMIT ?", (book, limit))]
+        return list(reversed(rows))

@@ -10,6 +10,9 @@ Commands:
   e2e                            End-to-end foundation check (plan §2.2): fetch ->
                                    train -> backtest -> news synthesis -> brief
   hide TICKER / unhide TICKER     Owner hide-list (plan §3.2; buy/sell happens outside)
+  web [--host H] [--port P]       Local dashboard (Phase 2, plan §3.3): Today / Book /
+                                   Health / Setup views over the same ledger; binds
+                                   127.0.0.1 by default
 """
 
 from __future__ import annotations
@@ -287,6 +290,18 @@ def cmd_e2e(args):
     return 1 if n_fail else 0
 
 
+def cmd_web(args):
+    cfg = load_config(args.config)
+    import uvicorn
+
+    from .web import create_app
+    app = create_app(cfg_path=args.config)
+    host = args.host or str(cfg.get("web.host", "127.0.0.1"))
+    port = int(args.port or cfg.get("web.port", 8420))
+    print(f"stockbot dashboard: http://{host}:{port}  (Ctrl-C to stop)")
+    uvicorn.run(app, host=host, port=port, log_level="warning")
+
+
 def cmd_hide(args):
     cfg = load_config(args.config)
     pipe = Pipeline(cfg)
@@ -341,6 +356,11 @@ def main(argv=None):
     p_hide.add_argument("--note", default="")
     p_hide.add_argument("--remove", action="store_true", help="unhide instead")
     p_hide.set_defaults(func=cmd_hide)
+
+    p_web = sub.add_parser("web", help="local dashboard (Phase 2)")
+    p_web.add_argument("--host", default=None, help="bind address (default 127.0.0.1)")
+    p_web.add_argument("--port", type=int, default=None, help="port (default from config web.port)")
+    p_web.set_defaults(func=cmd_web)
 
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
