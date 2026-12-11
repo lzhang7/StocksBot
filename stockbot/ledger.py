@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS signals (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     ts TEXT NOT NULL,
     ticker TEXT NOT NULL,
-    action TEXT NOT NULL,                -- call | put | flat
+    action TEXT NOT NULL,                -- buy | sell | call | put | flat (see actions.py)
     status TEXT NOT NULL DEFAULT 'open', -- open | resolved | expired | vetoed
     ml_prob_up REAL,
     ml_score REAL,
@@ -34,11 +34,20 @@ CREATE TABLE IF NOT EXISTS signals (
     pnl REAL,
     outcome_direction TEXT,               -- up | down | flat (realized vs signal)
     mode TEXT NOT NULL DEFAULT 'shadow',
-    notes TEXT
+    notes TEXT,
+    -- v2 (pivot) columns, added by migration:
+    book TEXT,
+    instrument TEXT,
+    shares INTEGER DEFAULT 0,
+    entry_date TEXT,
+    target_price REAL,
+    deadline_date TEXT,
+    exit_reason TEXT                      -- target | deadline | stop | expiry | reversal
 );
 CREATE TABLE IF NOT EXISTS equity_curve (
     ts TEXT NOT NULL,
-    equity REAL NOT NULL
+    equity REAL NOT NULL,
+    book TEXT
 );
 CREATE TABLE IF NOT EXISTS learning_state (
     key TEXT PRIMARY KEY,
@@ -57,13 +66,59 @@ CREATE TABLE IF NOT EXISTS llm_verdicts (
     catalysts TEXT,
     risks TEXT,
     reasoning TEXT,
-    articles TEXT,                        -- JSON snapshot for fine-tuning
+    articles TEXT,                        -- JSON snapshot: the news->outcome corpus
     resolved_direction TEXT,                -- what actually happened (learning)
-    resolved_ts TEXT
+    resolved_ts TEXT,
+    -- v2 columns:
+    book TEXT,
+    horizon_days INTEGER,
+    cited_urls TEXT,                        -- JSON list; hallucination-checked
+    hallucination_flag INTEGER DEFAULT 0     -- 1 = cited an unfetched URL
+);
+CREATE TABLE IF NOT EXISTS hidden (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    book TEXT,
+    note TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_signals_ticker ON signals(ticker, status);
 CREATE INDEX IF NOT EXISTS idx_signals_ts ON signals(ts);
 """
+
+# v2 indexes — created AFTER migration so they exist on both fresh and
+# migrated databases (an old signals table lacks the book column until then).
+_V2_INDEXES = [
+    "CREATE INDEX IF NOT EXISTS idx_signals_book ON signals(book, status)",
+]
+
+# v2 additive migration: columns that may be missing on a pre-pivot ledger.db.
+_V2_SIGNAL_COLUMNS = {
+    "book": "TEXT",
+    "instrument": "TEXT",
+    "shares": "INTEGER DEFAULT 0",
+    "entry_date": "TEXT",
+    "target_price": "REAL",
+    "deadline_date": "TEXT",
+    "exit_reason": "TEXT",
+}
+_V2_VERDICT_COLUMNS = {
+    "book": "TEXT",
+    "horizon_days": "INTEGER",
+    "cited_urls": "TEXT",
+    "hallucination_flag": "INTEGER DEFAULT 0",
+}
+_V2_EQUITY_COLUMNS = {
+    "book": "TEXT",
+}
+
+
+def _migrate(c, table: str, columns: dict[str, str]) -> None:
+    """Additively ALTER TABLE ... ADD COLUMN for any missing v2 columns."""
+    have = {row[1] for row in c.execute(f"PRAGMA table_info({table})")}
+    for col, decl in columns.items():
+        if col not in have:
+            c.execute(f"ALTER TABLE {table} ADD COLUMN {col} {decl}")
 
 
 def _now() -> str:
@@ -76,6 +131,11 @@ class Ledger:
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self._conn() as c:
             c.executescript(_SCHEMA)
+            _migrate(c, "signals", _V2_SIGNAL_COLUMNS)
+            _migrate(c, "llm_verdicts", _V2_VERDICT_COLUMNS)
+            _migrate(c, "equity_curve", _V2_EQUITY_COLUMNS)
+            for stmt in _V2_INDEXES:
+                c.execute(stmt)
 
     @contextmanager
     def _conn(self):
@@ -95,16 +155,21 @@ class Ledger:
     def record_signal(self, *, ticker, action, status, ml_prob_up, ml_score,
                       llm_score, llm_direction, llm_conviction, combined,
                       contracts=0, strike=None, expiration=None, spot=None,
-                      premium=None, mode="shadow", notes="") -> int:
+                      premium=None, mode="shadow", notes="",
+                      book=None, instrument=None, shares=0, entry_date=None,
+                      target_price=None, deadline_date=None) -> int:
         with self._conn() as c:
             cur = c.execute(
                 """INSERT INTO signals(ts, ticker, action, status, ml_prob_up,
                    ml_score, llm_score, llm_direction, llm_conviction, combined,
                    contracts, strike, expiration, spot_at_signal, premium_at_signal,
-                   mode, notes) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                   mode, notes, book, instrument, shares, entry_date,
+                   target_price, deadline_date)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (_now(), ticker, action, status, ml_prob_up, ml_score, llm_score,
                  llm_direction, llm_conviction, combined, contracts, strike,
-                 expiration, spot, premium, mode, notes),
+                 expiration, spot, premium, mode, notes, book, instrument,
+                 shares, entry_date, target_price, deadline_date),
             )
             return int(cur.lastrowid)
 
@@ -114,12 +179,14 @@ class Ledger:
                 "SELECT * FROM signals WHERE status='open' ORDER BY ts")]
 
     def resolve_signal(self, signal_id: int, *, exit_spot, exit_premium,
-                       outcome_direction: str, pnl: float, status="resolved"):
+                       outcome_direction: str, pnl: float, status="resolved",
+                       exit_reason=None):
         with self._conn() as c:
             c.execute(
                 """UPDATE signals SET status=?, exit_spot=?, exit_premium=?,
-                   exit_ts=?, pnl=?, outcome_direction=? WHERE id=?""",
-                (status, exit_spot, exit_premium, _now(), pnl, outcome_direction, signal_id),
+                   exit_ts=?, pnl=?, outcome_direction=?, exit_reason=? WHERE id=?""",
+                (status, exit_spot, exit_premium, _now(), pnl, outcome_direction,
+                 exit_reason, signal_id),
             )
 
     def recent_resolved(self, limit: int = 40):
@@ -128,34 +195,56 @@ class Ledger:
                 """SELECT * FROM signals WHERE status IN ('resolved','expired')
                    ORDER BY exit_ts DESC LIMIT ?""", (limit,))]
 
-    def rolling_hitrate(self, window: int) -> float | None:
+    def rolling_hitrate(self, window: int, book: str | None = None) -> float | None:
         rows = self.recent_resolved(window)
-        directional = [r for r in rows if r["pnl"] is not None and r["contracts"] > 0]
+        # A position is "directional" when it carries size — equity trades use
+        # `shares` (contracts=0), options use `contracts`.
+        directional = [r for r in rows
+                       if r["pnl"] is not None
+                       and ((r["contracts"] or 0) > 0 or (r.get("shares") or 0) > 0)
+                       and (book is None or (r.get("book") or "options_v1") == book)]
         if not directional:
             return None
         hits = sum(1 for r in directional if r["pnl"] > 0)
         return hits / len(directional)
 
-    def lifetime_stats(self) -> dict:
+    def lifetime_stats(self, book: str | None = None) -> dict:
         with self._conn() as c:
-            row = c.execute(
-                """SELECT COUNT(*) n,
-                          SUM(CASE WHEN status IN ('resolved','expired') THEN 1 ELSE 0 END) resolved,
-                          SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) wins,
-                          SUM(CASE WHEN pnl <= 0 AND status IN ('resolved','expired') THEN 1 ELSE 0 END) losses,
-                          SUM(COALESCE(pnl,0)) total_pnl
-                   FROM signals WHERE action != 'flat'""").fetchone()
+            if book is None:
+                row = c.execute(
+                    """SELECT COUNT(*) n,
+                              SUM(CASE WHEN status IN ('resolved','expired') THEN 1 ELSE 0 END) resolved,
+                              SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) wins,
+                              SUM(CASE WHEN pnl <= 0 AND status IN ('resolved','expired') THEN 1 ELSE 0 END) losses,
+                              SUM(COALESCE(pnl,0)) total_pnl
+                       FROM signals WHERE action != 'flat'""").fetchone()
+            else:
+                row = c.execute(
+                    """SELECT COUNT(*) n,
+                              SUM(CASE WHEN status IN ('resolved','expired') THEN 1 ELSE 0 END) resolved,
+                              SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) wins,
+                              SUM(CASE WHEN pnl <= 0 AND status IN ('resolved','expired') THEN 1 ELSE 0 END) losses,
+                              SUM(COALESCE(pnl,0)) total_pnl
+                       FROM signals WHERE action != 'flat' AND book=?""",
+                    (book,)).fetchone()
         return dict(row) if row else {}
 
     # ---------------- equity ---------------- #
 
-    def record_equity(self, equity: float):
+    def record_equity(self, equity: float, book: str | None = None):
         with self._conn() as c:
-            c.execute("INSERT INTO equity_curve(ts, equity) VALUES (?,?)", (_now(), equity))
+            c.execute("INSERT INTO equity_curve(ts, equity, book) VALUES (?,?,?)",
+                      (_now(), equity, book))
 
-    def latest_equity(self, default: float) -> float:
+    def latest_equity(self, default: float, book: str | None = None) -> float:
         with self._conn() as c:
-            row = c.execute("SELECT equity FROM equity_curve ORDER BY rowid DESC LIMIT 1").fetchone()
+            if book is None:
+                row = c.execute(
+                    "SELECT equity FROM equity_curve ORDER BY rowid DESC LIMIT 1").fetchone()
+            else:
+                row = c.execute(
+                    "SELECT equity FROM equity_curve WHERE book=? ORDER BY rowid DESC LIMIT 1",
+                    (book,)).fetchone()
         return float(row["equity"]) if row else default
 
     # ---------------- learning state ---------------- #
@@ -181,16 +270,21 @@ class Ledger:
 
     # ---------------- LLM verdicts (outcome labelling / research data) ---------------- #
 
-    def record_verdict(self, verdict, articles_snapshot: list[dict]) -> int:
+    def record_verdict(self, verdict, articles_snapshot: list[dict],
+                       book: str | None = None, horizon_days: int | None = None,
+                       cited_urls: list[str] | None = None,
+                       hallucination_flag: int = 0) -> int:
         with self._conn() as c:
             cur = c.execute(
                 """INSERT INTO llm_verdicts(ts, ticker, provider, model, direction,
-                   conviction, sentiment_score, catalysts, risks, reasoning, articles)
-                   VALUES (?,?,?,?,?,?,?,?,?,?,?)""",
+                   conviction, sentiment_score, catalysts, risks, reasoning, articles,
+                   book, horizon_days, cited_urls, hallucination_flag)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (_now(), verdict.ticker, verdict.provider, verdict.model,
                  verdict.direction, verdict.conviction, verdict.sentiment_score,
                  json.dumps(verdict.catalysts), json.dumps(verdict.risks),
-                 verdict.reasoning, json.dumps(articles_snapshot)),
+                 verdict.reasoning, json.dumps(articles_snapshot), book,
+                 horizon_days, json.dumps(cited_urls or []), hallucination_flag),
             )
             return int(cur.lastrowid)
 
@@ -216,11 +310,36 @@ class Ledger:
                    WHERE status IN ('resolved','expired') AND id > ?
                    ORDER BY id ASC LIMIT ?""", (last_id, limit))]
 
-    def has_verdict_today(self, ticker: str, day: str) -> bool:
+    def has_verdict_today(self, ticker: str, day: str,
+                          book: str | None = None) -> bool:
         """True if a verdict for this ticker was already recorded on `day`
-        (ISO date). Used to dedupe repeated intraday runs."""
+        (ISO date). Used to dedupe repeated intraday runs. Per-book when
+        multiple books track the same ticker (v2)."""
         with self._conn() as c:
-            row = c.execute(
-                "SELECT 1 FROM llm_verdicts WHERE ticker=? AND substr(ts,1,10)=? LIMIT 1",
-                (ticker, day)).fetchone()
+            if book is None:
+                row = c.execute(
+                    "SELECT 1 FROM llm_verdicts WHERE ticker=? AND substr(ts,1,10)=? LIMIT 1",
+                    (ticker, day)).fetchone()
+            else:
+                row = c.execute(
+                    "SELECT 1 FROM llm_verdicts WHERE ticker=? AND substr(ts,1,10)=? "
+                    "AND book=? LIMIT 1", (ticker, day, book)).fetchone()
         return row is not None
+
+    # ---------------- hide list (owner decision #8) ---------------- #
+
+    def hide(self, ticker: str, book: str | None = None, note: str = "") -> None:
+        with self._conn() as c:
+            c.execute("INSERT INTO hidden(ts, ticker, book, note) VALUES (?,?,?,?)",
+                      (_now(), ticker, book, note))
+
+    def unhide(self, ticker: str, book: str | None = None) -> None:
+        with self._conn() as c:
+            if book is None:
+                c.execute("DELETE FROM hidden WHERE ticker=?", (ticker,))
+            else:
+                c.execute("DELETE FROM hidden WHERE ticker=? AND book=?", (ticker, book))
+
+    def hidden_tickers(self) -> set[str]:
+        with self._conn() as c:
+            return {r[0] for r in c.execute("SELECT DISTINCT ticker FROM hidden")}

@@ -1,3 +1,3 @@
-"""Call/Put signal bot: classical ML time-series + LLM news reasoning."""
+"""stockbot: generalized stock prediction platform (books of strategies)."""
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

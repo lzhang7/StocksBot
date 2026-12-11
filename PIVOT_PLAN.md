@@ -299,19 +299,28 @@ Given past UI attempts were mixed and partially abandoned, the design bias is
 references updated. Data caches, ledger.db and models moved with the directory — no
 loss. Scheduler verified firing post-rename.
 
-**Phase 1 — Core book + long-only equities (the pivot).**
-- Config v2: `books:` block (v1: one `core` book — universe+tags, horizon 21,
-  instruments `equity-long`, thresholds, risk). Legacy flat keys migrate.
-- `optbot/instruments.py`: `EquityLong` — share sizing (dollar risk budget,
-  optional inverse-vol scaling), target-price + deadline exit rules.
-- Magnitude/quantile head in `ml_model.py` (walk-forward validated, tracked apart
-  from the binary head).
-- Theme tags + rollup + representative-instrument recommendation.
-- Ledger schema v2 (additive migration; old rows preserved as `options_v1`).
-- Per-book fusion state and defence.
-- E2E SPY validation command (§2.2) + tests (book isolation, sizing, exit rules,
-  migration).
+**Phase 1 — Core book + long-only equities (the pivot).** ✅ *executed 2026-12-10*.
+- Config v2: `books:` block (v1: one `core` book — universe+themes, horizon 21,
+  instrument `equity-long`, thresholds, risk). Legacy flat configs migrate
+  automatically (`books.migrate_legacy_config`).
+- `stockbot/instruments.py`: `EquityLong` — share sizing (dollar risk budget,
+  optional inverse-vol scaling), target-price + deadline + stop exit rules.
+- Magnitude/quantile head in `ml_model.py` (walk-forward validated; coverage
+  metric tracked apart from the binary head).
+- Theme tags + rollup (`books.theme_rollup`); the brief surfaces theme rows.
+- Ledger schema v2 (additive migration; old rows preserved; `hidden` table).
+  Action vocabulary centralized in `stockbot/actions.py` — fixes the latent
+  feedback sign bug that would have mis-scored every `buy` trade.
+- Per-book fusion state and defence (`{book}:*` ledger keys); per-book model
+  files; per-(ticker,book,day) verdict dedupe.
+- E2E validation command (`run.py e2e`, §2.2) — **5/5 checks passing live**;
+  test suite expanded to 12 (book migration, sizing, exit rules, sign_of,
+  recency window, GMT dates, ledger v2 migration, per-horizon verdict labelling).
 - Daily brief markdown (Layer A UX) ships with this phase.
+- Shared gate: backtest and live now both call `fusion.gate` (divergence fixed).
+- Search layer: Google News RSS adapter + 7d→28d recency window enforced in
+  the data layer; verdict schema gained causal_chain + cited_urls with
+  hallucination flagging (guard fired on real LM Studio output during E2E).
 
 **Phase 2 — Dashboard + news-history evaluation.**
 Local web page per §3.3 (views: Today / Book / Health / Setup). Evaluate archived

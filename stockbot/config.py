@@ -10,17 +10,31 @@ from typing import Any
 import yaml
 
 _DEFAULTS: dict[str, Any] = {
-    "universe": ["AAPL", "MSFT", "NVDA"],
+    # v2 default book (owner decisions: long-only, 21-trading-day horizon).
+    # A user config.yaml with a `books:` block replaces this wholesale per book;
+    # legacy flat configs are migrated by stockbot/books.py.
+    "books": {
+        "core": {
+            "instrument": "equity-long",
+            "ml": {"horizon_days": 21, "target_quantile": 0.75},
+            "universe": ["SPY"],
+            "fusion": {"long_threshold": 0.35, "short_threshold": -0.35},
+            "risk": {"vol_scale_sizing": True, "stop_fraction": 0.0},
+        },
+    },
     "data_dir": "data",
     "db_path": "data/ledger.db",
-    "market": {"history_period": "2y", "history_interval": "1d"},
+    "market": {"history_period": "2y", "history_interval": "1d",
+               "risk_free_rate": 0.045},
     "ml": {
-        "horizon_days": 5,
+        "horizon_days": 21,
         "test_size": 0.2,
         "n_estimators": 400,
         "min_train_rows": 300,
     },
-    "news": {"max_articles_per_ticker": 25, "use_yahoo_rss": True},
+    "news": {"max_articles_per_ticker": 25, "use_yahoo_rss": True,
+             "use_google_news": True,
+             "recency_days": 7, "fallback_recency_days": 28},
     "llm": {
         "provider": "lm-studio",
         "base_url": "http://localhost:1234/v1",
@@ -35,8 +49,8 @@ _DEFAULTS: dict[str, Any] = {
     "fusion": {
         "w_ml": 0.5,
         "w_llm": 0.5,
-        "call_threshold": 0.35,
-        "put_threshold": -0.35,
+        "long_threshold": 0.35,
+        "short_threshold": -0.35,
         "require_llm_agreement": True,
         "min_ml_probability": 0.55,
     },
@@ -45,6 +59,10 @@ _DEFAULTS: dict[str, Any] = {
         "risk_fraction_per_trade": 0.02,
         "max_open_positions": 5,
         "max_positions_per_ticker": 1,
+        "vol_scale_sizing": True,
+        "ref_ann_vol": 0.20,
+        "max_shares_per_order": 10000,
+        "stop_fraction": 0.0,
         "option_moneyness": 1.0,
         "target_dte": 30,
         "hitrate_window": 40,
@@ -58,10 +76,12 @@ _DEFAULTS: dict[str, Any] = {
     },
     "execution": {
         "mode": "shadow",
+        "equity_slippage_bps": 5.0,
+        "commission_per_share": 0.0,
         "slippage_per_contract": 0.02,
         "commission_per_contract": 0.65,
     },
-    "backtest": {"days": 252},
+    "backtest": {"days": 252, "history_period": "5y"},
 }
 
 
@@ -114,6 +134,12 @@ def load_config(path: str | Path | None = None) -> Config:
     if cfg_path.exists():
         with open(cfg_path, "r", encoding="utf-8") as f:
             user_raw = yaml.safe_load(f) or {}
+    # Legacy flat-config detection: if the USER's yaml carries top-level
+    # `universe:` but no `books:` block, migrate it — otherwise the v2
+    # defaults' books block would silently shadow the user's universe.
+    if user_raw and "universe" in user_raw and "books" not in user_raw:
+        from .books import migrate_legacy_config
+        user_raw = {**user_raw, "books": migrate_legacy_config(user_raw)}
     raw = _deep_merge(_DEFAULTS, user_raw)
     cfg = Config(raw=raw, root=root)
     cfg.data_dir.mkdir(parents=True, exist_ok=True)

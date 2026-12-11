@@ -13,7 +13,7 @@ import joblib
 import numpy as np
 import pandas as pd
 from sklearn.calibration import CalibratedClassifierCV
-from sklearn.ensemble import HistGradientBoostingClassifier
+from sklearn.ensemble import HistGradientBoostingClassifier, HistGradientBoostingRegressor
 from sklearn.metrics import brier_score_loss, log_loss, roc_auc_score
 from sklearn.pipeline import Pipeline
 from sklearn.impute import SimpleImputer
@@ -24,11 +24,33 @@ log = logging.getLogger(__name__)
 
 
 @dataclass
+class MagnitudeBundle:
+    """Quantile-regression head: predicts the q-th percentile of the forward
+    return over the book's horizon. Used for target-price exits (owner use
+    case: "sell at or before $[highest likely value]" — deliberately a
+    conservative quantile, NOT a predicted maximum)."""
+    pipeline: Pipeline
+    feature_columns: list[str]
+    quantile: float
+    trained_at: str
+    metrics: dict
+
+    def save(self, path: Path) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        joblib.dump(self, path)
+
+    @staticmethod
+    def load(path: Path) -> "MagnitudeBundle":
+        return joblib.load(path)
+
+
+@dataclass
 class ModelBundle:
     pipeline: Pipeline
     feature_columns: list[str]
     trained_at: str
     metrics: dict
+    magnitude: "MagnitudeBundle | None" = None
 
     def save(self, path: Path) -> None:
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -52,13 +74,89 @@ def _make_model(n_estimators: int) -> Pipeline:
     return Pipeline([("impute", SimpleImputer(strategy="median")), ("clf", cal)])
 
 
-def train_ticker_model(df: pd.DataFrame, cfg, ticker: str) -> ModelBundle | None:
+def _make_magnitude_model(n_estimators: int, quantile: float) -> Pipeline:
+    """Quantile-regression head (forward-return percentile)."""
+    reg = HistGradientBoostingRegressor(
+        loss="quantile",
+        quantile=quantile,
+        max_iter=n_estimators,
+        max_depth=4,
+        learning_rate=0.05,
+        l2_regularization=1.0,
+        random_state=42,
+    )
+    return Pipeline([("impute", SimpleImputer(strategy="median")), ("reg", reg)])
+
+
+def make_forward_return_target(close: pd.Series, horizon_days: int) -> pd.Series:
+    """Forward return over the horizon: close[t+h]/close[t] - 1, NaN where
+    the future close doesn't exist yet (same causal convention as make_target)."""
+    fwd = close.shift(-horizon_days)
+    return fwd / close - 1.0
+
+
+def train_magnitude_model(df: pd.DataFrame, cfg, ticker: str,
+                          horizon: int | None = None) -> MagnitudeBundle | None:
+    """Train the forward-return quantile head. Returns None on insufficient
+    history (same guard as the classifier)."""
+    min_rows = cfg.get("ml.min_train_rows", 300)
+    horizon = horizon if horizon is not None else int(cfg.get("ml.horizon_days", 21))
+    quantile = float(cfg.get("ml.target_quantile", 0.75))
+    quantile = min(0.95, max(0.5, quantile))
+
+    if len(df) < min_rows:
+        return None
+    feats = build_features(df)
+    target = make_forward_return_target(df["Close"].astype(float), horizon)
+    X = feats[FEATURE_COLUMNS]
+    y = target
+
+    valid = y.notna()
+    Xv, yv = X[valid], y[valid]
+    if len(Xv) < min_rows:
+        return None
+
+    test_frac = float(cfg.get("ml.test_size", 0.2))
+    split = int(len(Xv) * (1 - test_frac))
+    pipe = _make_magnitude_model(int(cfg.get("ml.n_estimators", 400)), quantile)
+    pipe.fit(Xv.iloc[:split], yv.iloc[:split])
+
+    metrics: dict = {}
+    if len(yv.iloc[split:]) > 30:
+        pred = pipe.predict(Xv.iloc[split:])
+        actual = yv.iloc[split:].values
+        # Quantile-coverage check: the fraction of realized returns at or below
+        # the prediction should approximate the quantile if calibrated.
+        coverage = float((actual <= pred).mean())
+        metrics = {
+            "val_rows": int(len(actual)),
+            "quantile": quantile,
+            "coverage": round(coverage, 4),          # want ≈ quantile
+            "mae": round(float(np.mean(np.abs(actual - pred))), 4),
+            "pred_median": round(float(np.median(pred)), 4),
+        }
+        log.info("%s magnitude validation metrics: %s", ticker, metrics)
+
+    pipe.fit(Xv, yv)  # refit on all labeled data for production use
+    return MagnitudeBundle(
+        pipeline=pipe,
+        feature_columns=FEATURE_COLUMNS,
+        quantile=quantile,
+        trained_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
+        metrics=metrics,
+    )
+
+
+def train_ticker_model(df: pd.DataFrame, cfg, ticker: str,
+                       horizon: int | None = None) -> ModelBundle | None:
     """Train on all data, validating chronologically on the tail.
 
-    Returns None when there is insufficient history.
+    Returns None when there is insufficient history. When the config enables
+    the magnitude head (``ml.target_quantile``), a quantile-regression head
+    is trained alongside and attached to the bundle.
     """
     min_rows = cfg.get("ml.min_train_rows", 300)
-    horizon = int(cfg.get("ml.horizon_days", 5))
+    horizon = horizon if horizon is not None else int(cfg.get("ml.horizon_days", 21))
     if len(df) < min_rows:
         log.warning("%s: only %d rows, skipping training", ticker, len(df))
         return None
@@ -96,13 +194,30 @@ def train_ticker_model(df: pd.DataFrame, cfg, ticker: str) -> ModelBundle | None
 
     # Refit on ALL labeled data for production use.
     pipe.fit(Xv, yv)
+    mag = None
+    if cfg.get("ml.target_quantile", None) is not None:
+        mag = train_magnitude_model(df, cfg, ticker, horizon=horizon)
     bundle = ModelBundle(
         pipeline=pipe,
         feature_columns=FEATURE_COLUMNS,
         trained_at=time.strftime("%Y-%m-%dT%H:%M:%S%z"),
         metrics=metrics,
+        magnitude=mag,
     )
     return bundle
+
+
+def predict_forward_return(mag: MagnitudeBundle, df: pd.DataFrame) -> float:
+    """Predicted q-th-percentile forward return over the horizon for the
+    latest bar (0.05 means +5%). Returns 0.0 if the frame is too short."""
+    if df is None or len(df) < 30:
+        return 0.0
+    feats = build_features(df)
+    X = feats[mag.feature_columns]
+    pred = float(mag.pipeline.predict(X)[-1])
+    if not np.isfinite(pred):
+        return 0.0
+    return pred
 
 
 def predict_up_probability(bundle: ModelBundle, df: pd.DataFrame) -> tuple[float, pd.DataFrame]:

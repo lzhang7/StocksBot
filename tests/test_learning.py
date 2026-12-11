@@ -1,4 +1,4 @@
-"""Unit tests for the learning loop and ledger helpers.
+"""Unit tests for the learning loop, ledger helpers, and the v2 pivot layers.
 
 Run with:  python3 tests/test_learning.py
 (No third-party test framework required.)
@@ -28,27 +28,25 @@ def _tmp_ledger() -> Ledger:
 
 def test_weights_learn_once():
     """Repeated runs must not re-reinforce the same resolved trades."""
-    cfg = load_config(None)  # defaults
+    cfg = load_config(None)
     led = _tmp_ledger()
     state = FusionState()
-
-    # Simulate a resolved winning trade.
     sid = led.record_signal(
-        ticker="TEST", action="call", status="open", ml_prob_up=0.7,
+        ticker="SPY", action="buy", status="open", ml_prob_up=0.7,
         ml_score=0.4, llm_score=0.0, llm_direction="flat",
-        llm_conviction=0.5, combined=0.2, contracts=1, strike=100.0,
-        expiration="2027-01-15", spot=100.0, premium=5.0, mode="shadow")
-    led.resolve_signal(sid, exit_spot=101.0, exit_premium=6.0,
+        llm_conviction=0.5, combined=0.2, contracts=0, shares=100,
+        spot=100.0, premium=100.0, mode="shadow", book="core")
+    led.resolve_signal(sid, exit_spot=101.0, exit_premium=101.0,
                        outcome_direction="up", pnl=100.0, status="resolved")
 
     w0 = state.w_ml
-    update_fusion_weights(led, state, cfg)
+    update_fusion_weights(led, {"core": state}, cfg)
     assert state.w_ml != w0, "weights should adapt on the first run"
     adapted = state.w_ml
 
     # Several more runs with no new resolved trades: weights must NOT move.
     for _ in range(5):
-        update_fusion_weights(led, state, cfg)
+        update_fusion_weights(led, {"core": state}, cfg)
     assert state.w_ml == adapted, \
         f"weights drifted on repeat runs: {adapted} -> {state.w_ml}"
     print("test_weights_learn_once: OK")
@@ -61,9 +59,9 @@ def test_verdict_dedupe():
     assert not led.has_verdict_today("SPY", today)
     v = NewsVerdict(ticker="SPY", direction="flat", conviction=0.5,
                     sentiment_score=0.0, provider="test")
-    led.record_verdict(v, [])
-    assert led.has_verdict_today("SPY", today)
-    assert not led.has_verdict_today("QQQ", today)
+    led.record_verdict(v, [], book="core")
+    assert led.has_verdict_today("SPY", today, book="core")
+    assert not led.has_verdict_today("QQQ", today, book="core")
     print("test_verdict_dedupe: OK")
 
 
@@ -72,11 +70,11 @@ def test_resolved_after_high_water_mark():
     ids = []
     for i in range(3):
         sid = led.record_signal(
-            ticker="TEST", action="call", status="open", ml_prob_up=0.7,
+            ticker="TEST", action="buy", status="open", ml_prob_up=0.7,
             ml_score=0.4, llm_score=0.0, llm_direction="flat",
-            llm_conviction=0.5, combined=0.2, contracts=1, strike=100.0,
-            expiration="2027-01-15", spot=100.0, premium=5.0, mode="shadow")
-        led.resolve_signal(sid, exit_spot=101.0, exit_premium=6.0,
+            llm_conviction=0.5, combined=0.2, contracts=0, shares=10,
+            spot=100.0, premium=100.0, mode="shadow", book="core")
+        led.resolve_signal(sid, exit_spot=101.0, exit_premium=101.0,
                            outcome_direction="up", pnl=10.0, status="resolved")
         ids.append(sid)
     after = [r["id"] for r in led.resolved_after(ids[0] - 1)]
@@ -91,14 +89,14 @@ def test_defence_triggers_at_zero_hitrate():
     (the old `hitrate > 0` guard silently skipped it). Widening is capped."""
     cfg = load_config(None)
     state = FusionState()
-    base = state.call_threshold
+    base = state.long_threshold
     maybe_defend(state, cfg, 0.0)
-    assert state.call_threshold > base, "0% hit-rate did not trigger defence"
+    assert state.long_threshold > base, "0% hit-rate did not trigger defence"
     for _ in range(100):
         maybe_defend(state, cfg, 0.0)
-    assert state.call_threshold <= 0.90 + 1e-9, "widening is uncapped"
+    assert state.long_threshold <= 0.90 + 1e-9, "widening is uncapped"
     maybe_defend(state, cfg, None)
-    assert state.call_threshold <= 0.90 + 1e-9
+    assert state.long_threshold <= 0.90 + 1e-9
     print("test_defence_triggers_at_zero_hitrate: OK")
 
 
@@ -110,17 +108,184 @@ def test_heuristic_word_boundaries():
     from stockbot.data_news import Article
     arts = [Article(ticker="SPY", title="Banks beat execution fears again",
                     summary="No fraud; officials deny a ban on the decline")]
-    # 'beat' is bullish and 'fraud'/'ban'/'decline' are bearish words but only
-    # as whole words: 'beat' matches once, 'fraud' matches once, 'ban' matches
-    # once -> the old substring matcher would have counted more hits.
     v = analyst._analyze_heuristic("SPY", arts)
     assert v.provider == "heuristic"
-    # Sanity: a plainly bearish headline still scores bearish.
+    # Sanity: a plainly bearish headline still scores bearish (long-only
+    # vocab maps bearish to flat, which is the safe answer).
     arts2 = [Article(ticker="SPY", title="Lawsuit and fraud probe plunge shares",
                      summary="investigation deepens; guidance cut")]
     v2 = analyst._analyze_heuristic("SPY", arts2)
-    assert v2.direction in ("put", "flat")
+    assert v2.direction in ("flat", "sell")
     print("test_heuristic_word_boundaries: OK")
+
+
+# ---------------- v2 pivot layers ---------------- #
+
+def test_actions_sign_of():
+    """The latent bug this replaces: sign = 1.0 if action == 'call' else -1.0
+    would score every winning 'buy' trade as bearish."""
+    from stockbot.actions import sign_of
+    assert sign_of("buy") == 1.0
+    assert sign_of("call") == 1.0
+    assert sign_of("sell") == -1.0
+    assert sign_of("put") == -1.0
+    assert sign_of("flat") == 0.0
+    assert sign_of("unknown-garbage") == 0.0  # fail safe, not fail wrong
+    print("test_actions_sign_of: OK")
+
+
+def test_equity_sizing_and_exits():
+    from stockbot.instruments import EquityLong
+    cfg = load_config(None)
+    inst = EquityLong(cfg)
+    # Dollar-risk budget sizing: 100k * 2% = $2000 budget @ $100 -> 20 shares
+    d = inst.size(signal_score=0.5, spot=100.0, equity=100_000.0,
+                   open_positions=0, open_for_ticker=0, ann_vol=None)
+    assert d.shares == 20 and not d.vetoed, d
+    # Position caps veto
+    d2 = inst.size(signal_score=0.5, spot=100.0, equity=100_000.0,
+                    open_positions=5, open_for_ticker=0)
+    assert d2.vetoed and d2.shares == 0
+    # Exit rules: target / deadline / stop
+    ex = inst.exit_check(spot=110.0, target_price=108.0, deadline="2027-01-01",
+                         stop_price=None)
+    assert ex.exit_ and ex.reason == "target"
+    ex = inst.exit_check(spot=50.0, target_price=108.0, deadline="2026-01-01",
+                         stop_price=None)
+    assert ex.exit_ and ex.reason == "deadline"
+    ex = inst.exit_check(spot=89.0, target_price=108.0, deadline="2027-01-01",
+                         stop_price=90.0)
+    assert ex.exit_ and ex.reason == "stop"
+    ex = inst.exit_check(spot=100.0, target_price=108.0, deadline="2027-01-01",
+                         stop_price=90.0)
+    assert not ex.exit_
+    print("test_equity_sizing_and_exits: OK")
+
+
+def test_books_migration_and_theme_rollup():
+    from stockbot.books import load_books, theme_rollup, migrate_legacy_config
+    # Legacy flat config migrates to a single 'core' book
+    legacy = {"universe": ["SPY", {"ticker": "XLE", "themes": ["energy"]}],
+              "ml": {"horizon_days": 5},
+              "fusion": {"call_threshold": 0.4, "put_threshold": -0.3}}
+    books = migrate_legacy_config(legacy)
+    assert "core" in books
+    assert books["core"]["ml"]["horizon_days"] == 5
+    assert books["core"]["fusion"]["long_threshold"] == 0.4
+    assert books["core"]["fusion"]["short_threshold"] == -0.3
+    # The live config loads with a 'core' book
+    cfg = load_config(None)
+    loaded = load_books(cfg)
+    assert "core" in loaded
+    assert loaded["core"].horizon_days >= 1
+    # Theme rollup aggregates
+    from stockbot.books import Book, UniverseEntry
+    from stockbot.config import Config
+    raw = {"fusion": {"long_threshold": 0.35}}
+    book = Book(name="t", cfg=Config(raw=raw),
+                universe=[UniverseEntry("XLE", ["energy"]),
+                         UniverseEntry("OIH", ["energy"]),
+                         UniverseEntry("SPY", ["broad"])])
+    rows = theme_rollup(book, {"XLE": 0.5, "OIH": 0.6, "SPY": 0.1},
+                        {"XLE": "buy", "OIH": "buy"})
+    energy = [r for r in rows if r["theme"] == "energy"][0]
+    assert energy["n_scored"] == 2 and energy["n_bullish"] == 2
+    assert energy["unanimous_bullish"]
+    print("test_books_migration_and_theme_rollup: OK")
+
+
+def test_recency_window_filters_stale_news():
+    """The 7d/28d window is a data-layer guarantee (owner decision #7)."""
+    from stockbot.data_news import Article, fetch_news
+    from datetime import datetime, timezone, timedelta
+    now = datetime.now(timezone.utc)
+    fresh = Article("X", "fresh", "", "", (now - timedelta(days=2)).isoformat())
+    stale = Article("X", "stale", "", "", (now - timedelta(days=40)).isoformat())
+    # Monkeypatch the fetchers to avoid network in the unit test
+    import stockbot.data_news as dn
+    orig_yf, orig_rss = dn.fetch_yfinance_news, dn.fetch_yahoo_rss
+    dn.fetch_yfinance_news = lambda t: [fresh, stale]
+    dn.fetch_yahoo_rss = lambda t: []
+    try:
+        arts = fetch_news("X", use_yahoo_rss=False, recency_days=7,
+                          fallback_recency_days=28, max_articles=25)
+        titles = [a.title for a in arts]
+        assert "fresh" in titles and "stale" not in titles, titles
+    finally:
+        dn.fetch_yfinance_news, dn.fetch_yahoo_rss = orig_yf, orig_rss
+    print("test_recency_window_filters_stale_news: OK")
+
+
+def test_gmt_date_parses():
+    """The confirmed bug: strptime %z rejects the literal 'GMT' zone that
+    Yahoo RSS serves; parsedate_to_datetime handles it."""
+    from stockbot.data_news import _parse_date
+    out = _parse_date("Mon, 07 Dec 2026 14:00:00 GMT")
+    assert out.startswith("2026-12-07"), out
+    assert "+00:00" in out
+    print("test_gmt_date_parses: OK")
+
+
+def test_ledger_v2_migration_additive():
+    """An old-schema ledger.db gains v2 columns without losing rows."""
+    import sqlite3
+    fd = tempfile.mkdtemp()
+    path = Path(fd) / "ledger.db"
+    # Simulate a pre-v2 database
+    with sqlite3.connect(path) as c:
+        c.execute("""CREATE TABLE signals (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
+            ticker TEXT NOT NULL, action TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open', ml_prob_up REAL,
+            ml_score REAL, llm_score REAL, llm_direction TEXT,
+            llm_conviction REAL, combined REAL, contracts INTEGER DEFAULT 0,
+            strike REAL, expiration TEXT, spot_at_signal REAL,
+            premium_at_signal REAL, exit_spot REAL, exit_premium REAL,
+            exit_ts TEXT, pnl REAL, outcome_direction TEXT,
+            mode TEXT NOT NULL DEFAULT 'shadow', notes TEXT)""")
+        c.execute("""CREATE TABLE llm_verdicts (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, ts TEXT NOT NULL,
+            ticker TEXT NOT NULL, provider TEXT, model TEXT, direction TEXT,
+            conviction REAL, sentiment_score REAL, catalysts TEXT, risks TEXT,
+            reasoning TEXT, articles TEXT, resolved_direction TEXT,
+            resolved_ts TEXT)""")
+        c.execute("""CREATE TABLE equity_curve (ts TEXT NOT NULL, equity REAL NOT NULL)""")
+        c.execute("INSERT INTO signals(ts,ticker,action,status) VALUES('2026-01-01','OLD','call','vetoed')")
+    led = Ledger(path)  # opens -> migrates
+    with sqlite3.connect(path) as c:
+        cols = {r[1] for r in c.execute("PRAGMA table_info(signals)")}
+        assert {"book", "instrument", "shares", "target_price",
+                "deadline_date", "exit_reason"} <= cols
+        n = c.execute("SELECT COUNT(*) FROM signals").fetchone()[0]
+        assert n == 1, "old row must survive migration"
+        ecol = {r[1] for r in c.execute("PRAGMA table_info(equity_curve)")}
+        assert "book" in ecol
+    print("test_ledger_v2_migration_additive: OK")
+
+
+def test_verdict_labelling_uses_own_horizon():
+    """v2: each verdict is labelled at its recorded horizon, not a global one."""
+    import sqlite3
+    from datetime import datetime, timedelta, timezone
+    import pandas as pd
+    led = _tmp_ledger()
+    # 60 synthetic business days of steadily-rising prices ending today
+    idx = pd.bdate_range(end=pd.Timestamp.now().normalize(), periods=60)
+    df = pd.DataFrame({"Close": range(100, 160)}, index=idx)
+    v = NewsVerdict(ticker="TEST", direction="buy", conviction=0.8,
+                    sentiment_score=0.5, provider="test")
+    led.record_verdict(v, [], book="core", horizon_days=10)
+    # Backdate the verdict ts by 30 days so its 10-day horizon has elapsed
+    old_ts = (datetime.now(timezone.utc) - timedelta(days=30)).isoformat()
+    with sqlite3.connect(led.path) as c:
+        c.execute("UPDATE llm_verdicts SET ts=? WHERE id=1", (old_ts,))
+    resolve_llm_verdicts(led, {"TEST": df})
+    assert led.pending_verdicts() == [], "verdict should be labelled once elapsed"
+    with sqlite3.connect(led.path) as c:
+        rd = c.execute("SELECT resolved_direction, horizon_days FROM llm_verdicts").fetchone()
+    assert rd[0] == "long", f"rising prices should label 'long', got {rd[0]}"
+    assert rd[1] == 10
+    print("test_verdict_labelling_uses_own_horizon: OK")
 
 
 if __name__ == "__main__":
@@ -130,4 +295,11 @@ if __name__ == "__main__":
     test_resolved_after_high_water_mark()
     test_defence_triggers_at_zero_hitrate()
     test_heuristic_word_boundaries()
+    test_actions_sign_of()
+    test_equity_sizing_and_exits()
+    test_books_migration_and_theme_rollup()
+    test_recency_window_filters_stale_news()
+    test_gmt_date_parses()
+    test_ledger_v2_migration_additive()
+    test_verdict_labelling_uses_own_horizon()
     print("all tests passed")

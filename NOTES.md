@@ -7,6 +7,76 @@ shadow mode that simulates suggestions and tracks success/failure **before real
 money**. The LLM is *not* fine-tuned — learning applies to the traditional-ML /
 fusion layer only. Broker of record: **Fidelity**.
 
+## Pivot to stockbot (2026-12-09/10) — Phase 1 complete
+
+Owner decisions (PIVOT_PLAN.md §0): rename to stockbot; v1 long-only equities;
+21-trading-day default horizon; target price = conservative quantile (75th pct);
+LLM web-search news synthesis (7d→28d recency); Hide button instead of
+approve/dismiss; existing Fidelity portfolio out of scope. See PIVOT_PLAN.md for
+the full contract and roadmap.
+
+What Phase 1 added:
+
+- **Books** (`stockbot/books.py`): each book = (horizon, instrument, universe,
+  risk profile). v1 ships one `core` book (equity-long, 21d). Legacy flat
+  configs migrate automatically; books never share horizons/state.
+- **Action vocabulary** (`stockbot/actions.py`): single source of truth for
+  buy/sell/call/put/flat + `sign_of`. Fixes the latent feedback bug (the old
+  `sign = 1.0 if action == "call" else -1.0` would have scored every winning
+  `buy` trade as bearish).
+- **Instruments** (`stockbot/instruments.py`): EquityLong with dollar-budget
+  sizing (optional inverse-vol scaling) and target/deadline/stop exit rules;
+  options kept as an inert Phase 3+ seam.
+- **Magnitude head** (`ml_model.py`): quantile-regression HGB on forward
+  returns → target prices; coverage metric tracked in validation.
+- **Shared gate** (`fusion.gate`): the live pipeline AND the backtest now use
+  the same entry-gate function — the pre-v2 backtest had a looser, divergent
+  gate (p ≥ 0.5+threshold/2 vs live combined-threshold). Backtest results are
+  correspondingly stricter now; that is the point.
+- **Ledger v2**: additive migration (book/instrument/shares/target_price/
+  deadline_date/exit_reason on signals; book/horizon/cited_urls/
+  hallucination_flag on verdicts; book on equity_curve; `hidden` table). Old
+  rows survive; migration is idempotent.
+- **News search layer** (`data_news.py`): Google News RSS adapter, 7d→28d
+  recency window enforced in the data layer, GMT-date parsing fix (see bugs).
+- **Verdict schema**: causal_chain + cited_urls; cited URLs checked against
+  the fetched article set → hallucination_flag in the ledger (it fired on real
+  LM Studio output during E2E — the guard works).
+- **Per-book fusion state & defence**: ledger keys `{book}:w_ml` etc.;
+  feedback groups resolved trades by book.
+- **Daily brief** (`brief.py`): data/reports/daily_YYYY-MM-DD.md — Layer A UX.
+- **CLI**: `e2e` (5-layer foundation check), `hide`/`unhide`, per-book
+  `report`/`state`/`backtest`.
+
+## Bugs fixed in the Phase 1 review
+
+15. `test_verdict_dedupe` hardcoded `today = "2026-12-06"` while
+    `record_verdict` stamps the real clock — a time bomb that failed every day
+    after it was written. Now uses the actual date.
+16. **Yahoo RSS dates never parsed**: `strptime %z` rejects the literal "GMT"
+    zone the feed serves, so every RSS article kept a raw RFC-822 string —
+    breaking newest-first sorting and any recency filter. Fixed with
+    `email.utils.parsedate_to_datetime` (regression test added). This mattered
+    directly for the owner's 7d/28d window requirement.
+17. **Backtest/live gate divergence**: the backtest reimplemented a looser
+    entry rule than the live gate. Now both call `fusion.gate`.
+18. **NaN in-progress bars cached**: yfinance served SPY's 2026-12-10 bar with
+    Volume present but OHLC NaN; the cache accepted it and `spot` became NaN
+    (brief showed `target=nan`). `data_market.fetch_history` now drops
+    price-less rows before caching/returning.
+19. **Feedback sign bug (latent)**: see actions.py above — fixed by routing
+    every sign decision through `sign_of`.
+20. **Verdict dedupe conflated books**: `has_verdict_today` is now per
+    (ticker, book, day); model files are keyed per book
+    (`data/models/<book>/<ticker>.joblib`).
+21. Stale branding swept: USER_AGENT (CallPutBot → StockBot/0.2), __init__
+    docstring, version 0.2.0.
+
+Note: pre-v2 global learning_state keys (w_ml/call_threshold/...) remain in the
+DB but are intentionally unused — per-book `{book}:*` keys are the source of
+truth. Old flat model files under `data/models/*.joblib` are likewise orphaned
+(harmless; delete at leisure).
+
 ## Decisions made (2026-12-06 review)
 
 - **No LLM fine-tuning.** The ShareGPT corpus exporter was removed. LLM verdicts

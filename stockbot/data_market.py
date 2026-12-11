@@ -36,8 +36,14 @@ class MarketData:
         if fresh is not None and len(fresh):
             fresh.index = pd.to_datetime(fresh.index).tz_localize(None)
             fresh = fresh[OHLCV_COLS].astype(float)
+            # yfinance can serve an in-progress/unsettled bar with NaN prices
+            # (confirmed on SPY 2026-12-10: Volume present, OHLC NaN). Never
+            # cache or return price-less rows — the next fetch replaces them
+            # with the settled bar.
+            fresh = fresh.dropna(subset=["Close"])
             merged = pd.concat([cached, fresh]) if len(cached) else fresh
             merged = merged[~merged.index.duplicated(keep="last")].sort_index()
+            merged = merged.dropna(subset=["Close"])
             merged.to_csv(self._cache_path(ticker))
             return merged
         if len(cached):

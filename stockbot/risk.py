@@ -1,5 +1,10 @@
 """Risk management: position sizing, exposure caps, defensive threshold
-widening when rolling hit-rate degrades."""
+widening when rolling hit-rate degrades.
+
+v2: sizing is instrument-aware — equity books size through
+``instruments.EquityLong``; the premium-budget path here remains for the
+future options sleeve. Threshold state fields are long/short (see fusion.py).
+"""
 
 from __future__ import annotations
 
@@ -13,7 +18,7 @@ log = logging.getLogger(__name__)
 @dataclass
 class RiskDecision:
     ticker: str
-    action: str                # call | put | flat (may be vetoed)
+    action: str                # buy | sell | call | put | flat (may be vetoed)
     contracts: int
     reason: str
     vetoed: bool = False
@@ -21,8 +26,12 @@ class RiskDecision:
 
 def size_position(action: str, spot: float, premium: float, equity: float,
                   cfg, open_positions: int, open_for_ticker: int) -> RiskDecision:
-    if action == "flat":
-        return RiskDecision("", "flat", 0, "no signal")
+    """Options-style premium-budget sizing (Phase 3+ seam; v1 books are
+    long-only equity and size via instruments.EquityLong instead)."""
+    from .actions import FLAT, is_directional
+
+    if action == FLAT or not is_directional(action):
+        return RiskDecision("", FLAT, 0, "no signal")
     if premium <= 0 or not math.isfinite(premium):
         return RiskDecision("", action, 0, "invalid premium", vetoed=True)
 
@@ -48,7 +57,7 @@ def size_position(action: str, spot: float, premium: float, equity: float,
 def maybe_defend(state, cfg, rolling_hitrate: float | None) -> tuple[float, float]:
     """Widen thresholds when rolling hit-rate falls below the floor.
 
-    Returns the (possibly updated) call/put thresholds. State is mutated.
+    Returns the (possibly updated) (long, short) thresholds. State is mutated.
     Widening is capped at `risk.max_threshold` so repeated degraded runs
     cannot push the thresholds to absurd values.
     """
@@ -58,15 +67,15 @@ def maybe_defend(state, cfg, rolling_hitrate: float | None) -> tuple[float, floa
     # Note: hitrate == 0.0 (all losses) MUST trigger defence; the previous
     # `> 0` guard silently excluded the worst case.
     if rolling_hitrate is not None and rolling_hitrate < floor:
-        state.call_threshold = min(cap, state.call_threshold + step)
-        state.put_threshold = max(-cap, state.put_threshold - step)
+        state.long_threshold = min(cap, state.long_threshold + step)
+        state.short_threshold = max(-cap, state.short_threshold - step)
         log.warning("Defensive mode: rolling hit-rate %.3f < floor %.3f -> "
                     "thresholds widened to [+%.3f, %.3f]",
-                    rolling_hitrate, floor, state.call_threshold, state.put_threshold)
+                    rolling_hitrate, floor, state.long_threshold, state.short_threshold)
     elif rolling_hitrate is not None and rolling_hitrate > floor + 0.08:
         # Recover gradually back toward the configured baseline.
-        base_call = float(cfg.get("fusion.call_threshold", 0.35))
-        base_put = float(cfg.get("fusion.put_threshold", -0.35))
-        state.call_threshold = max(base_call, state.call_threshold - step * 0.5)
-        state.put_threshold = min(base_put, state.put_threshold + step * 0.5)
-    return state.call_threshold, state.put_threshold
+        base_long = float(cfg.get("fusion.long_threshold", 0.35))
+        base_short = float(cfg.get("fusion.short_threshold", -0.35))
+        state.long_threshold = max(base_long, state.long_threshold - step * 0.5)
+        state.short_threshold = min(base_short, state.short_threshold + step * 0.5)
+    return state.long_threshold, state.short_threshold

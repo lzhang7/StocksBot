@@ -1,12 +1,15 @@
 """Command-line interface.
 
 Commands:
-  run [--live] [--tickers A,B]   Full daily cycle (shadow by default)
-  train                          Fetch data + train/retrain ML models
-  report                         Performance summary from the ledger
-  resolve                        Mark/resolve open shadow positions only
-  backtest [--days N]            Walk-forward ML backtest on cached history
-  state                          Show current learned fusion parameters
+  run [--live] [--tickers A,B]   Full daily cycle (shadow by default); writes the daily brief
+  train                          Fetch data + train/retrain ML models (all books)
+  report                         Performance summary from the ledger (per book)
+  resolve                        Mark/resolve open positions only
+  backtest [--days N]             Walk-forward ML backtest (per book, shared live gate)
+  state                          Show learned fusion parameters (per book)
+  e2e                            End-to-end foundation check (plan §2.2): fetch ->
+                                   train -> backtest -> news synthesis -> brief
+  hide TICKER / unhide TICKER     Owner hide-list (plan §3.2; buy/sell happens outside)
 """
 
 from __future__ import annotations
@@ -34,6 +37,9 @@ def cmd_run(args):
     pipe = Pipeline(cfg, live=args.live)
     report = pipe.run(tickers=tickers)
     print(format_report(report))
+    from .brief import write_brief
+    path = write_brief(report, pipe, cfg.data_dir / "reports")
+    print(f"\nBrief: {path}")
     if pipe.broker.mode == "live":
         print("\n*** LIVE MODE — real orders were attempted. ***")
     else:
@@ -47,18 +53,25 @@ def cmd_train(args):
     cfg = load_config(args.config)
     pipe = Pipeline(cfg)
     from .data_market import MarketData
-    from .ml_model import train_ticker_model
 
     md = MarketData(cfg.data_dir)
-    for ticker in cfg.universe:
-        df = md.fetch_history(ticker, cfg.get("market.history_period", "2y"))
-        bundle = train_ticker_model(df, cfg, ticker)
-        if bundle:
-            path = pipe.models_dir / f"{ticker.replace('/', '_')}.joblib"
-            bundle.save(path)
-            print(f"{ticker}: trained, val metrics = {bundle.metrics}")
-        else:
-            print(f"{ticker}: skipped (insufficient history)")
+    for book in pipe.books.values():
+        for ticker in book.tickers:
+            try:
+                df = md.fetch_history(ticker, book.get("market.history_period", "2y"))
+            except Exception as e:  # noqa: BLE001
+                print(f"{book.name}/{ticker}: no data ({e})")
+                continue
+            from .ml_model import train_ticker_model
+            bundle = train_ticker_model(df, book.cfg, ticker, horizon=book.horizon_days)
+            if bundle:
+                path = pipe._model_path(book.name, ticker)
+                bundle.save(path)
+                print(f"{book.name}/{ticker}: trained, val metrics = {bundle.metrics}"
+                      + (f", magnitude = {bundle.magnitude.metrics}"
+                         if bundle.magnitude else ""))
+            else:
+                print(f"{book.name}/{ticker}: skipped (insufficient history)")
 
 
 def cmd_resolve(args):
@@ -68,12 +81,14 @@ def cmd_resolve(args):
 
     md = MarketData(cfg.data_dir)
     histories = {}
-    report_rows = []
-    for ticker in cfg.universe:
-        try:
-            histories[ticker] = md.fetch_history(ticker)
-        except Exception:  # noqa: BLE001
-            pass
+    for book in pipe.books.values():
+        for ticker in book.tickers:
+            if ticker in histories:
+                continue
+            try:
+                histories[ticker] = md.fetch_history(ticker)
+            except Exception:  # noqa: BLE001
+                pass
     from .pipeline import RunReport
 
     report = RunReport()
@@ -86,23 +101,33 @@ def cmd_resolve(args):
 def cmd_report(args):
     cfg = load_config(args.config)
     pipe = Pipeline(cfg)
-    stats = pipe.ledger.lifetime_stats()
-    hitrate = pipe.ledger.rolling_hitrate(int(cfg.get("risk.hitrate_window", 40)))
-    equity = pipe.ledger.latest_equity(float(cfg.get("risk.starting_equity", 1e5)))
-    print("=== Lifetime (all modes) ===")
-    print(f"  signals recorded : {stats.get('n', 0)}")
-    print(f"  resolved         : {stats.get('resolved') or 0}")
-    print(f"  wins / losses    : {stats.get('wins') or 0} / {stats.get('losses') or 0}")
-    print(f"  realized P&L     : ${float(stats.get('total_pnl') or 0):,.2f}")
-    print(f"  rolling hit-rate : {hitrate if hitrate is not None else 'n/a'}")
-    print(f"  current equity   : ${equity:,.2f}")
-    print("=== Learned fusion state ===")
-    print(f"  w_ml={pipe.state.w_ml:.3f} w_llm={pipe.state.w_llm:.3f} "
-          f"call_t={pipe.state.call_threshold:.3f} put_t={pipe.state.put_threshold:.3f}")
-    print("=== Open positions ===")
-    for pos in pipe.ledger.open_positions():
-        print(f"  #{pos['id']} {pos['ticker']} {pos['action']} x{pos['contracts']} "
-              f"K={pos['strike']} exp={pos['expiration']} entry=${pos['premium_at_signal']}")
+    for book_name, book in pipe.books.items():
+        stats = pipe.ledger.lifetime_stats(book=book_name)
+        hitrate = pipe.ledger.rolling_hitrate(
+            int(book.get("risk.hitrate_window", 40)), book=book_name)
+        equity = pipe.ledger.latest_equity(
+            float(book.get("risk.starting_equity", 1e5)), book=book_name)
+        st = pipe.states[book_name]
+        print(f"=== Book '{book_name}' ({book.instrument_kind}, "
+              f"horizon {book.horizon_days}) ===")
+        print(f"  signals recorded : {stats.get('n', 0)}")
+        print(f"  resolved         : {stats.get('resolved') or 0}")
+        print(f"  wins / losses    : {stats.get('wins') or 0} / {stats.get('losses') or 0}")
+        print(f"  realized P&L     : ${float(stats.get('total_pnl') or 0):,.2f}")
+        print(f"  rolling hit-rate : {hitrate if hitrate is not None else 'n/a'}")
+        print(f"  current equity   : ${equity:,.2f}")
+        print(f"  fusion state     : w_ml={st.w_ml:.3f} w_llm={st.w_llm:.3f} "
+              f"long_t={st.long_threshold:.3f} short_t={st.short_threshold:.3f}")
+        opens = [p for p in pipe.ledger.open_positions()
+                 if (p.get("book") or "options_v1") == book_name]
+        print(f"  open positions   : {len(opens)}")
+        for pos in opens:
+            print(f"    #{pos['id']} {pos['ticker']} {pos['action']} "
+                  f"x{pos.get('shares') or pos.get('contracts')} "
+                  f"entry=${pos.get('premium_at_signal') or 0} "
+                  f"target={pos.get('target_price') or '—'} "
+                  f"deadline={pos.get('deadline_date') or pos.get('expiration') or '—'}")
+        print()
 
 
 def cmd_backtest(args):
@@ -110,43 +135,172 @@ def cmd_backtest(args):
     from .backtest import run_backtest
     from .data_market import MarketData
 
+    pipe = Pipeline(cfg)
     md = MarketData(cfg.data_dir)
     histories = {}
     days = int(args.days) if args.days else int(cfg.get("backtest.days", 252))
-    for ticker in cfg.universe:
-        try:
-            df = md.fetch_history(ticker, "5y")
-            if days:
-                df = df.tail(days * 2)
-            histories[ticker] = df
-        except Exception as e:  # noqa: BLE001
-            print(f"{ticker}: no data ({e})")
-    results = run_backtest(histories, cfg)
-    print(f"{'ticker':<8}{'test_n':>8}{'trades':>8}{'hit%':>8}{'P&L':>14}{'AUC':>8}{'Brier':>8}")
+    period = str(cfg.get("backtest.history_period", "5y"))
+    for book in pipe.books.values():
+        for ticker in book.tickers:
+            if ticker in histories:
+                continue
+            try:
+                df = md.fetch_history(ticker, period)
+                if days:
+                    df = df.tail(days * 2)
+                histories[ticker] = df
+            except Exception as e:  # noqa: BLE001
+                print(f"{ticker}: no data ({e})")
+    results = run_backtest(pipe.books, histories)
+    print(f"{'book/ticker':<16}{'test_n':>8}{'signals':>8}{'trades':>8}{'hit%':>8}"
+          f"{'P&L':>14}{'AUC':>8}{'Brier':>8}")
     for r in results:
         hit = (r.hits / r.n_trades * 100) if r.n_trades else float("nan")
-        print(f"{r.ticker:<8}{r.n_test:>8}{r.n_trades:>8}{hit:>8.1f}"
+        print(f"{r.ticker:<16}{r.n_test:>8}{r.n_signals:>8}{r.n_trades:>8}{hit:>8.1f}"
               f"{r.total_pnl:>14,.2f}"
               f"{(r.auc if r.auc is not None else float('nan')):>8.3f}"
               f"{(r.brier if r.brier is not None else float('nan')):>8.3f}")
+        if r.exits:
+            print(f"{'':<16} exits: " + ", ".join(f"{k}={v}" for k, v in r.exits.items()))
     total = sum(r.total_pnl for r in results)
-    print(f"total backtest P&L: ${total:,.2f} (ML leg only; news not backtested)")
+    print(f"total backtest P&L: ${total:,.2f} (ML leg only; news not backtested — "
+          f"the search layer accumulates that corpus in shadow mode)")
 
 
 def cmd_state(args):
     cfg = load_config(args.config)
     pipe = Pipeline(cfg)
-    print(json.dumps({
-        "w_ml": pipe.state.w_ml, "w_llm": pipe.state.w_llm,
-        "call_threshold": pipe.state.call_threshold,
-        "put_threshold": pipe.state.put_threshold,
-        "run_count": pipe.ledger.get_state("run_count", 0),
-    }, indent=2))
+    out = {}
+    for book_name, st in pipe.states.items():
+        out[book_name] = {
+            "w_ml": st.w_ml, "w_llm": st.w_llm,
+            "long_threshold": st.long_threshold,
+            "short_threshold": st.short_threshold,
+        }
+    out["run_count"] = pipe.ledger.get_state("run_count", 0)
+    print(json.dumps(out, indent=2))
+
+
+def cmd_e2e(args):
+    """End-to-end foundation check (plan §2.2): exercises fetch -> train ->
+    predict -> news synthesis -> ledger -> brief, and reports each layer."""
+    cfg = load_config(args.config)
+    tickers = args.tickers.split(",") if args.tickers else None
+    pipe = Pipeline(cfg)
+    checks: list[tuple[str, bool, str]] = []
+
+    def check(name: str, ok: bool, detail: str = ""):
+        checks.append((name, ok, detail))
+        print(f"  [{'PASS' if ok else 'FAIL'}] {name}" + (f" — {detail}" if detail else ""))
+
+    print("=== stockbot E2E foundation check ===")
+    # 1) data fetch
+    try:
+        from .data_market import MarketData
+        md = MarketData(cfg.data_dir)
+        fetched = {}
+        for book in pipe.books.values():
+            for t in (tickers or book.tickers):
+                if t not in fetched:
+                    fetched[t] = md.fetch_history(
+                        t, book.get("market.history_period", "2y"))
+        ok = all(len(df) >= 300 for df in fetched.values())
+        check("market data fetch", ok,
+              ", ".join(f"{t}:{len(df)} rows" for t, df in fetched.items()))
+    except Exception as e:  # noqa: BLE001
+        check("market data fetch", False, str(e)[:120])
+        fetched = {}
+
+    # 2) ML train + predict
+    try:
+        from .ml_model import predict_up_probability, train_ticker_model
+        trained, probs = [], []
+        for book in pipe.books.values():
+            for t in (tickers or book.tickers):
+                df = fetched.get(t)
+                if df is None or df.empty:
+                    continue
+                b = train_ticker_model(df, book.cfg, t, horizon=book.horizon_days)
+                if b is not None:
+                    trained.append(f"{book.name}/{t}")
+                    p, _ = predict_up_probability(b, df)
+                    probs.append(p)
+        check("ML train+predict", len(trained) > 0 and all(0 <= p <= 1 for p in probs),
+              f"{len(trained)} model(s): {', '.join(trained[:6])}")
+    except Exception as e:  # noqa: BLE001
+        check("ML train+predict", False, str(e)[:120])
+
+    # 3) news synthesis (search layer + recency window)
+    try:
+        from .data_news import fetch_news
+        total_articles, parsed_dates = 0, 0
+        for t in (tickers or list(fetched.keys()) or ["SPY"]):
+            arts = fetch_news(
+                t,
+                use_yahoo_rss=True,
+                max_articles=25,
+                recency_days=int(cfg.get("news.recency_days", 7) or 0) or None,
+                fallback_recency_days=int(cfg.get("news.fallback_recency_days", 28) or 0) or None,
+                use_google_news=bool(cfg.get("news.use_google_news", False)),
+                google_query=t,
+            )
+            total_articles += len(arts)
+            parsed_dates += sum(1 for a in arts if a.published)
+        check("news fetch + date parse", total_articles > 0,
+              f"{total_articles} article(s), {parsed_dates} with parsed dates")
+    except Exception as e:  # noqa: BLE001
+        check("news fetch + date parse", False, str(e)[:120])
+
+    # 4) LLM verdict (or heuristic fallback)
+    try:
+        from .data_news import fetch_news
+        from .news_analyst import NewsAnalyst
+        analyst = NewsAnalyst(cfg)
+        t0 = (tickers or ["SPY"])[0]
+        arts = fetch_news(t0, max_articles=12)
+        v = analyst.analyze(t0, arts, float(fetched[t0]["Close"].iloc[-1]) if t0 in fetched else 0.0,
+                            21, actions=("buy",))
+        check("LLM news verdict", v.direction in ("buy", "flat", "call", "put"),
+              f"provider={v.provider} direction={v.direction} "
+              f"conviction={v.conviction:.2f} hallucination_flag={v.hallucination_flag}")
+    except Exception as e:  # noqa: BLE001
+        check("LLM news verdict", False, str(e)[:120])
+
+    # 5) full cycle + ledger + brief
+    try:
+        report = pipe.run(tickers=tickers)
+        from .brief import write_brief
+        path = write_brief(report, pipe, cfg.data_dir / "reports")
+        n_signals = pipe.ledger.lifetime_stats().get("n", 0)
+        check("full cycle + ledger + brief", path.exists(),
+              f"run #{pipe.ledger.get_state('run_count', 0)}, {len(report.rows)} row(s), brief at {path}")
+    except Exception as e:  # noqa: BLE001
+        check("full cycle + ledger + brief", False, str(e)[:120])
+
+    n_fail = sum(1 for _, ok, _ in checks if not ok)
+    print(f"=== E2E: {len(checks) - n_fail}/{len(checks)} checks passed ===")
+    return 1 if n_fail else 0
+
+
+def cmd_hide(args):
+    cfg = load_config(args.config)
+    pipe = Pipeline(cfg)
+    for t in args.tickers.split(","):
+        t = t.strip()
+        if not t:
+            continue
+        if args.remove:
+            pipe.ledger.unhide(t)
+            print(f"unhidden: {t}")
+        else:
+            pipe.ledger.hide(t, note=args.note or "")
+            print(f"hidden: {t}")
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser(prog="stockbot",
-                                     description="Call/put signal bot: ML + LLM news fusion")
+                                     description="stockbot: ML + LLM news fusion "
+                                                 "stock prediction platform (books)")
     parser.add_argument("--config", default=None, help="path to config.yaml")
     parser.add_argument("-v", "--verbose", action="store_true")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -163,7 +317,7 @@ def main(argv=None):
     p_rep = sub.add_parser("report", help="performance summary")
     p_rep.set_defaults(func=cmd_report)
 
-    p_res = sub.add_parser("resolve", help="resolve open shadow positions")
+    p_res = sub.add_parser("resolve", help="resolve open positions")
     p_res.set_defaults(func=cmd_resolve)
 
     p_bt = sub.add_parser("backtest", help="walk-forward ML backtest")
@@ -173,9 +327,20 @@ def main(argv=None):
     p_st = sub.add_parser("state", help="show learned fusion parameters")
     p_st.set_defaults(func=cmd_state)
 
+    p_e2e = sub.add_parser("e2e", help="end-to-end foundation check")
+    p_e2e.add_argument("--tickers", default=None, help="comma-separated override")
+    p_e2e.set_defaults(func=cmd_e2e)
+
+    p_hide = sub.add_parser("hide", help="hide a ticker from the brief/report flow")
+    p_hide.add_argument("tickers", help="comma-separated tickers")
+    p_hide.add_argument("--note", default="")
+    p_hide.add_argument("--remove", action="store_true", help="unhide instead")
+    p_hide.set_defaults(func=cmd_hide)
+
     args = parser.parse_args(argv)
     _setup_logging(args.verbose)
-    args.func(args)
+    rc = args.func(args)
+    sys.exit(rc or 0)
 
 
 if __name__ == "__main__":

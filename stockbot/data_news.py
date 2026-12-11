@@ -13,10 +13,11 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 
 import requests
+from datetime import timedelta
 
 log = logging.getLogger(__name__)
 
-USER_AGENT = "Mozilla/5.0 (compatible; CallPutBot/0.1)"
+USER_AGENT = "Mozilla/5.0 (compatible; StockBot/0.2)"
 _RSS_URL = "https://feeds.finance.yahoo.com/rss/2.0/headline?s={ticker}&region=US&lang=en-US"
 
 
@@ -35,9 +36,27 @@ def _clean_html(text: str) -> str:
 
 
 def _parse_date(value: str) -> str:
+    """Normalize a date string to ISO-8601 UTC.
+
+    Handles the three shapes news sources actually serve: ISO-8601 ("...Z"),
+    RFC-822 with numeric offset ("+0000"), and RFC-822 with the literal
+    "GMT" zone — which Python's strptime %z does NOT accept (confirmed
+    empirically; this was a silent bug that left every Yahoo RSS article
+    date unparseable, breaking recency filtering and newest-first sorting).
+    """
     if not value:
         return ""
-    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%a, %d %b %Y %H:%M:%S %z", "%Y-%m-%d"):
+    # RFC-822 with a literal 'GMT' zone: parsedate_to_datetime handles it.
+    try:
+        from email.utils import parsedate_to_datetime
+        dt = parsedate_to_datetime(value)
+        if dt is not None:
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt.astimezone(timezone.utc).isoformat()
+    except (TypeError, ValueError):
+        pass
+    for fmt in ("%Y-%m-%dT%H:%M:%SZ", "%Y-%m-%dT%H:%M:%S%z", "%Y-%m-%d"):
         try:
             dt = datetime.strptime(value, fmt)
             if dt.tzinfo is None:
@@ -46,6 +65,26 @@ def _parse_date(value: str) -> str:
         except ValueError:
             continue
     return value
+
+
+def article_age_days(published: str, now: datetime | None = None) -> float | None:
+    """Age of an article in days, or None if the date is unparseable.
+
+    The recency window (owner decision: 7d preferred, 28d fallback) filters
+    on this — an unparseable date is treated as UNKNOWN age, never as
+    'infinite age', so unknown-date articles are kept but flagged by the
+    caller if it wants strictness.
+    """
+    if not published:
+        return None
+    try:
+        dt = datetime.fromisoformat(published)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    now = now or datetime.now(timezone.utc)
+    return (now - dt).total_seconds() / 86400.0
 
 
 def fetch_yahoo_rss(ticker: str, timeout: int = 15) -> list[Article]:
@@ -70,6 +109,46 @@ def fetch_yahoo_rss(ticker: str, timeout: int = 15) -> list[Article]:
         return out
     except Exception as e:  # noqa: BLE001
         log.warning("RSS fetch failed for %s: %s", ticker, e)
+        return []
+
+
+_GOOGLE_NEWS_URL = ("https://news.google.com/rss/search"
+                     "?q={query}&hl=en-US&gl=US&ceid=US:en")
+
+
+def fetch_google_news(query: str, timeout: int = 15,
+                      recency_days: int | None = None) -> list[Article]:
+    """Search-layer adapter (plan §2.3): Google News RSS search, free/no key.
+
+    ``query`` is a search expression (e.g. "Exxon Mobil OR Chevron oil").
+    Google News supports date-qualified queries ("when:7d", "after:2026-12-01")
+    but the feed is unofficial and can change — so the recency window is ALSO
+    enforced locally on parsed dates (data-layer guarantee, not LLM hope).
+    Returns Articles tagged with the query as their 'ticker' field so the
+    caller can attribute them; failures degrade to an empty list.
+    """
+    q = query
+    if recency_days:
+        q = f"{query} when:{min(recency_days, 30)}d"
+    try:
+        resp = requests.get(_GOOGLE_NEWS_URL.format(query=requests.utils.quote(q)),
+                            headers={"User-Agent": USER_AGENT}, timeout=timeout)
+        resp.raise_for_status()
+        root = ET.fromstring(resp.content)
+        out: list[Article] = []
+        for item in root.iter("item"):
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            desc = _clean_html(item.findtext("description") or "")
+            pub = _parse_date((item.findtext("pubDate") or "").strip())
+            source = (item.findtext("{https://news.google.com/rss}source")
+                      or item.findtext("source") or "Google News")
+            if title:
+                out.append(Article(ticker=query, title=title, summary=desc,
+                                   link=link, published=pub, source=source))
+        return out
+    except Exception as e:  # noqa: BLE001
+        log.warning("Google News fetch failed for %r: %s", query, e)
         return []
 
 
@@ -105,8 +184,19 @@ def fetch_yfinance_news(ticker: str) -> list[Article]:
         return []
 
 
-def fetch_news(ticker: str, use_yahoo_rss: bool = True, max_articles: int = 25) -> list[Article]:
-    """Fetch and dedupe news for a ticker; newest first."""
+def fetch_news(ticker: str, use_yahoo_rss: bool = True, max_articles: int = 25,
+               recency_days: int | None = None,
+               fallback_recency_days: int | None = None,
+               use_google_news: bool = False,
+               google_query: str = "") -> list[Article]:
+    """Fetch and dedupe news for a ticker; newest first.
+
+    Recency window (owner decision #7): when ``recency_days`` is set, prefer
+    articles within that window; if fewer than ``max_articles`` survive, widen
+    to ``fallback_recency_days`` (e.g. 7 -> 28). Articles with unparseable
+    dates are kept only when the window is wide enough to matter (they sort
+    last), never silently dropped.
+    """
     articles: list[Article] = []
     seen: set[str] = set()
 
@@ -120,9 +210,33 @@ def fetch_news(ticker: str, use_yahoo_rss: bool = True, max_articles: int = 25) 
     _add(fetch_yfinance_news(ticker))
     if use_yahoo_rss:
         _add(fetch_yahoo_rss(ticker))
+    if use_google_news:
+        # Search-layer adapter: query by company name / theme, not just the
+        # ticker symbol (symbol letters collide with common words — plan
+        # §2.3.1). The caller supplies the query; empty query disables it.
+        q = google_query or ticker
+        _add(fetch_google_news(q, recency_days=recency_days))
 
-    articles.sort(key=lambda a: a.published or "", reverse=True)
-    return articles[:max_articles]
+    ordered = list(articles)
+    if recency_days is not None:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=recency_days)
+        recent = [a for a in ordered
+                  if a.published == "" or _dt_of(a.published) >= cutoff]
+        if fallback_recency_days is not None and len(recent) < max_articles:
+            cutoff2 = datetime.now(timezone.utc) - timedelta(days=fallback_recency_days)
+            recent = [a for a in ordered
+                      if a.published == "" or _dt_of(a.published) >= cutoff2]
+        ordered = recent
+    # Newest first.
+    ordered.sort(key=lambda a: a.published or "", reverse=True)
+    return ordered[:max_articles]
+
+
+def _dt_of(iso: str) -> datetime:
+    dt = datetime.fromisoformat(iso)
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt
 
 
 def articles_to_prompt_payload(articles: list[Article]) -> list[dict]:

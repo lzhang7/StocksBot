@@ -35,6 +35,25 @@ class ShadowBroker:
     def __init__(self, cfg):
         self.cfg = cfg
 
+    def execute_equity(self, ticker: str, action: str, shares: int,
+                       spot: float) -> Fill:
+        """Shadow fill for an equity trade: spot +/- slippage (bps, one-way).
+
+        Returns a Fill whose ``contracts`` field carries the SHARE count and
+        whose strike/expiration are None (equity has neither).
+        """
+        from .actions import sign_of
+
+        slip_bps = float(self.cfg.get("execution.equity_slippage_bps", 5.0))
+        comm_ps = float(self.cfg.get("execution.commission_per_share", 0.0))
+        # Buying pays up, selling receives less: friction always works against us.
+        fill = spot * (1.0 + sign_of(action) * slip_bps / 10_000.0)
+        cost = fill * shares + comm_ps * shares
+        log.info("[SHADOW] equity fill %s %s x%d @ $%.4f (cost $%.2f)",
+                 ticker, action, shares, fill, cost)
+        return Fill(ticker, action, shares, None, None,
+                    round(fill, 4), round(cost, 2))
+
     def execute(self, ticker: str, action: str, contracts: int, strike: float,
                 expiration: str, spot: float, iv: float, r: float = 0.045) -> Fill:
         slip = float(self.cfg.get("execution.slippage_per_contract", 0.02))
@@ -83,6 +102,13 @@ class LiveBroker:
                 + ". Set them as environment variables and implement the "
                   "execute() method for your broker before going live."
             )
+
+    def execute_equity(self, ticker, action, shares, spot) -> Fill:
+        raise NotImplementedError(
+            "LiveBroker.execute_equity is an integration seam. Implement it "
+            "against your broker's API — the pipeline already produces every "
+            "field needed for the order (ticker, action, shares, spot)."
+        )
 
     def execute(self, ticker, action, contracts, strike, expiration, spot, iv,
                 r=0.045) -> Fill:

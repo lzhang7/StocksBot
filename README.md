@@ -1,141 +1,157 @@
-# Call/Put Bot — ML + LLM News Fusion Trading Signal Engine
+# stockbot — Generalized Stock Prediction Platform
 
-A focused trading-signal bot for a **small universe of securities** that combines:
+A trading-signal platform for a **curated ticker universe**, built around
+**strategy books**. Each book is one strategy: `(horizon, instrument,
+universe, risk profile)`. v1 ships a single `core` book: **long-only
+equities/ETFs at a 21-trading-day horizon**, with options as a Phase 3+ seam.
 
-1. **Classical ML** — calibrated gradient-boosted classifiers predict the
-   probability that each ticker closes *above* today's price within a
-   configurable horizon (default 5 trading days), using ~20 engineered
-   technical/statistical features, all strictly causal (no lookahead).
-2. **LLM reasoning** — every run feeds the latest news flow per ticker to an
-   LLM hosted locally in **LM Studio** by default (any OpenAI-compatible
-   endpoint also works: OpenAI, Ollama, vLLM…), which returns a structured
-   JSON verdict: direction, conviction, catalysts, risks.
-3. **Signal fusion** — the two independent views are combined into one score
-   with learnable weights; trades fire only when the fused score clears a
-   threshold *and* the calibrated ML probability clears a minimum edge bar.
-4. **Learning from mistakes** — every suggestion is tracked in a SQLite
-   ledger; realized outcomes feed back into fusion weights and defensive
-   threshold widening, and LLM verdicts are labelled with realized outcomes
-   as research data.
-5. **Shadow mode by default** — suggestions are simulated with Black-Scholes
-   valuation, slippage and commissions. Real money requires an explicit
-   double opt-in (config **and** `--live` flag) plus broker credentials.
+The platform combines:
+
+1. **Classical ML** — a calibrated gradient-boosted classifier predicts
+   P(close above today within the book's horizon) from ~20 strictly causal
+   technical/statistical features, plus a **quantile-regression magnitude
+   head** that produces the conservative target price for each recommendation
+   (75th percentile of the predicted forward-return distribution — a
+   deliberate "highest *likely* value", not a predicted maximum).
+2. **LLM news reasoning (search layer)** — news is fetched per ticker from
+   yfinance + Yahoo RSS + Google News RSS search, **date-filtered in the data
+   layer** (7-day window preferred, 28-day fallback) and fed to an LLM hosted
+   locally in **LM Studio** by default (any OpenAI-compatible endpoint works).
+   The verdict schema includes direction, conviction, a **causal chain**
+   (e.g. "Iran conflict → supply risk → crude ↑ → energy equities ↑"), and
+   cited URLs — citations are checked against the fetched article set and
+   **hallucinations are flagged in the ledger**.
+3. **Signal fusion** — the ML and LLM views combine into one score with
+   learnable per-book weights; the trade gate is a **single shared function
+   (`fusion.gate`) used by both the live pipeline and the backtest**, so they
+   cannot diverge.
+4. **Learning from mistakes** — every suggestion lands in a SQLite ledger;
+   realized outcomes feed per-book fusion weights and defensive threshold
+   widening; LLM verdicts are labelled with realized outcomes *at their own
+   book's horizon*, accumulating the news→outcome research corpus.
+5. **Shadow mode by default** — suggestions are simulated with slippage and
+   commissions. Real money requires explicit double opt-in (config **and**
+   `--live`) plus broker credentials.
 
 ## Quick start
 
 ```bash
 pip install -r requirements.txt
 
-python run.py backtest          # walk-forward ML backtest on real history
-python run.py train             # fetch data + train models
-python run.py run               # full daily cycle in SHADOW mode
-python run.py report            # performance + learned parameters
-python run.py state             # current fusion weights/thresholds
+python run.py e2e              # end-to-end foundation check (5 layers)
+python run.py backtest         # walk-forward ML backtest per book
+python run.py train            # fetch data + train models (all books)
+python run.py run              # full daily cycle in SHADOW mode + daily brief
+python run.py report           # per-book performance + learned parameters
+python run.py state            # per-book fusion weights/thresholds
+python run.py hide SPY         # owner hide-list (buy/sell happens outside)
 
 ./scripts/install_scheduler.sh  # optional: run daily automatically (launchd)
 ```
 
-Set `universe:` in `config.yaml` to your tickers — it is fully flexible.
-Broad aggregate/ETF names (SPY, QQQ, …) make a natural core; fewer tickers
-means more compute per name.
+Universe and themes live under `books:` in `config.yaml` — fully flexible.
+Legacy flat configs (top-level `universe:`) are migrated automatically.
+
+## Books
+
+```yaml
+books:
+  core:
+    instrument: equity-long     # v1; "options" is a Phase 3+ seam
+    ml:
+      horizon_days: 21          # drives ML target + LLM prompt + verdict labelling
+      target_quantile: 0.75     # magnitude head (target prices)
+    universe:
+      - ticker: SPY
+        themes: [broad]
+    fusion: {long_threshold: 0.35, ...}
+    risk:   {risk_fraction_per_trade: 0.02, vol_scale_sizing: true, ...}
+```
+
+Books are independent: separate horizons, fusion state, defence thresholds and
+model files (`data/models/<book>/<ticker>.joblib`). Nothing crosses between
+books. A future months-scale (2mo+) book is a config change, not a code change.
 
 ## LLM: LM Studio (default)
 
 The bot talks to your local **LM Studio server** (default
-`http://localhost:1234/v1` — the same server Bionic uses). Just have LM
-Studio running with a chat model loaded; no API key needed:
+`http://localhost:1234/v1`). No API key needed:
 
 ```yaml
 llm:
   base_url: http://localhost:1234/v1
   api_key_env: ""      # local server, no key
   model: auto           # auto-picks the first loaded chat model
-  # or pin one:  model: qwen/qwen4-35b-a3b
 ```
 
 `model: auto` queries `/v1/models` and selects the first chat model
-(skipping embedding/STT/TTS entries). Pin an explicit model id for
-determinism. If the endpoint is unreachable, the bot falls back to a
-deterministic keyword-heuristic scorer so the pipeline (and its learning
-loop) still runs.
+(skipping embedding/STT/TTS entries). If the endpoint is unreachable, the bot
+falls back to a deterministic keyword-heuristic scorer (word-boundary matched)
+so the pipeline and its learning loop still run.
 
-To use a hosted model instead, point `llm.base_url` at it and set
-`llm.api_key_env` to the name of the env var holding your key.
-
-## How a run cycle works
+## How a run cycle works (per book)
 
 ```
-fetch OHLCV (yfinance, cached+accumulated in data/*.csv)
-fetch news (yfinance news + Yahoo RSS, deduped)
+fetch OHLCV (yfinance, cached+accumulated, NaN bars dropped)
+fetch news (yfinance + Yahoo RSS + Google News search; 7d→28d recency window)
         │
-        ├─ resolve/mark open shadow positions (expiry, reversals)
+        ├─ resolve open positions (equity: target hit / deadline / stop)
         ├─ LEARNING STEP
-        │    • label pending LLM verdicts with realized outcomes
-        │    • multiplicative-weight update of w_ml / w_llm
+        │    • label pending verdicts at their OWN horizon
+        │    • per-book multiplicative-weight update of w_ml / w_llm
         │    • defensive threshold widening if rolling hit-rate < floor
         │    • retrain ML models every N runs (walk-forward validated)
         │
         └─ per ticker:
-             ML: HistGradientBoosting + sigmoid calibration → p(up)
-             LLM: news → {direction, conviction, catalysts, risks}
+             ML: calibrated HGB → p(up); quantile head → target price
+             LLM: news → {direction, conviction, causal_chain, cited_urls}
              fusion: combined = (w_ml·(2p−1) + w_llm·llm_score) / Σw
-             gate: |combined| ≥ threshold AND p ≥ min_ml_probability
-                   AND LLM does not actively disagree
-             risk: premium budget sizing, position caps
+             gate: shared fusion.gate() — same function as the backtest
+             risk: dollar-budget sizing, optional inverse-vol scaling, caps
              execution: ShadowBroker (default) or LiveBroker (seam)
              ledger: signal, verdict, equity curve → SQLite
+        │
+        └─ theme rollup → daily brief (data/reports/daily_YYYY-MM-DD.md)
 ```
 
-## Shadow mode & the learning loop
+## Daily brief (Layer A UX)
 
-- Every non-flat suggestion is stored in `data/ledger.db` (`signals`,
-  `llm_verdicts`, `equity_curve`, `learning_state`).
-- Positions are marked to market with Black-Scholes and settled at expiry or
-  on reversal; P&L includes commission friction.
-- Resolved outcomes drive three adaptive mechanisms (see
-  `stockbot/feedback.py`): fusion weight adaptation (each resolved trade is
-  learned from exactly once, via a high-water mark in the ledger),
-  defensive threshold widening, and ground-truth labelling of LLM verdicts.
-- The labelled verdicts accumulate in the `llm_verdicts` table as a
-  news→outcome research dataset (the LLM itself is not fine-tuned; this
-  data documents how well its reasoning predicts realized moves).
+Every run writes `data/reports/daily_YYYY-MM-DD.md`: signal table per book
+(deterministic math beside LLM reasoning), open positions with target/deadline,
+theme rollup rows, veto reasons, and learned state. Zero dependencies, readable
+in any editor. The Phase 2 web dashboard will read the same SQLite ledger.
 
 ## Daily scheduling (macOS)
 
-`./scripts/install_scheduler.sh [HH:MM]` installs a launchd job that runs
-`python3 run.py run` once a day (default **13:30 local** = 30 min after the
-US market close). Logs go to `data/scheduler.log`. Remove it with
-`./scripts/install_scheduler.sh --remove`. Note that launchd jobs only fire
-while the Mac is awake — check your energy/sleep settings if the machine is
-asleep at the scheduled hour.
+`./scripts/install_scheduler.sh [HH:MM]` installs the launchd job
+`com.stockbot.daily` (default **13:30 local** = 30 min after US market close).
+Logs go to `data/scheduler.log`. Remove with `--remove`. launchd only fires
+while the Mac is awake.
 
 ## Going live (deliberately hard)
 
 Live trading is **off by default and fails closed**:
 
 1. `execution.mode: live` in config **and** `--live` on the CLI.
-2. Broker credentials in the environment (defaults expect
-   `ALPACA_API_KEY` / `ALPACA_SECRET_KEY`; rename in `brokers.py` for any
-   broker that offers an official API).
-3. `stockbot/brokers.py::LiveBroker.execute` is an unimplemented seam — wire
-   it to your broker's API. The pipeline already produces every order field
-   (ticker, call/put, contracts, strike, expiry).
+2. Broker credentials in the environment.
+3. `stockbot/brokers.py::LiveBroker.execute_equity` / `.execute` are
+   unimplemented seams — wire them to your broker's API. The pipeline already
+   produces every order field (ticker, action, shares, spot).
 
-**Fidelity note:** Fidelity offers no official retail trading API, so a fully
-automated live path is not available there today. See `NOTES.md` for the
-options (order-ticket assist mode, or a broker with a real API).
+**Fidelity note:** Fidelity offers no official retail trading API; the
+order-ticket assist mode (bot writes a daily order sheet, you place orders
+manually) is the recommended path. See `NOTES.md`.
 
 ## Honest caveats
 
 - Daily stock-direction prediction is genuinely hard; validation AUCs near
-  0.5 are common. The gating thresholds exist precisely so the bot stays flat
-  when edge is weak — `flat` is a first-class signal.
-- Shadow option pricing uses realized vol as an IV proxy and assumes
-  European-style exercise; real option chains (bid/ask, assignment, IV skew)
-  will differ. Treat shadow P&L as a *relative* skill signal, not a forecast
-  of live fills.
-- Backtests cover the ML leg only (historical news is unreliable); shadow mode
-  is how you accumulate the news→outcome corpus.
+  0.5 are common (SPY currently validates at ~0.36–0.50 depending on window).
+  The gating thresholds exist precisely so the bot stays flat when edge is
+  weak — `flat` is a first-class signal.
+- Backtests cover the ML leg only (historical news is unavailable); the
+  search layer accumulates the news→outcome corpus in shadow mode instead.
+- The Google News RSS adapter is unofficial and can change or rate-limit;
+  adapters are pluggable and fail soft to the other sources.
 - Nothing here is financial advice. Size positions so a total loss is
   acceptable.
 
@@ -143,27 +159,31 @@ options (order-ticket assist mode, or a broker with a real API).
 
 ```
 stockbot/
-├── config.yaml            # universe, thresholds, LLM provider, risk, learning
+├── config.yaml            # books, LLM provider, global defaults
 ├── run.py                 # entry point
 ├── stockbot/
-│   ├── config.py           # YAML + defaults, dotted access
-│   ├── data_market.py      # yfinance OHLCV with accumulating cache
-│   ├── data_news.py        # news ingestion (yfinance + RSS), normalized
-│   ├── features.py         # causal feature engineering + labels
-│   ├── ml_model.py         # calibrated HGB classifier, walk-forward metrics
-│   ├── news_analyst.py     # LLM verdicts + heuristic fallback
-│   ├── fusion.py           # weighted fusion + agreement gating
-│   ├── risk.py             # sizing, exposure caps, defensive mode
-│   ├── options.py          # Black-Scholes, IV, contract suggestion
-│   ├── brokers.py          # ShadowBroker (real friction) / LiveBroker seam
-│   ├── ledger.py           # SQLite: signals, verdicts, equity, state
-│   ├── feedback.py         # weight adaptation, verdict labelling
-│   ├── backtest.py         # walk-forward ML backtest
-│   ├── pipeline.py         # orchestration
-│   └── cli.py              # argparse commands
+│   ├── actions.py         # action vocabulary + sign helpers (single source)
+│   ├── books.py           # strategy books, legacy-config migration, theme rollup
+│   ├── instruments.py     # EquityLong (sizing/valuation/exit rules); options seam
+│   ├── config.py          # YAML + defaults, dotted access
+│   ├── data_market.py     # yfinance OHLCV with accumulating cache
+│   ├── data_news.py       # news ingestion (yfinance + RSS + Google News), recency window
+│   ├── features.py        # causal feature engineering + labels
+│   ├── ml_model.py        # calibrated HGB classifier + quantile magnitude head
+│   ├── news_analyst.py    # LLM verdicts (causal chain, citations) + heuristic fallback
+│   ├── fusion.py          # weighted fusion + shared gate() (live AND backtest)
+│   ├── risk.py            # sizing caps, defensive mode
+│   ├── options.py         # Black-Scholes, IV (Phase 3+ seam)
+│   ├── brokers.py         # ShadowBroker equity fills / LiveBroker seam
+│   ├── ledger.py          # SQLite: signals, verdicts, equity, state, hidden
+│   ├── feedback.py        # per-book weight adaptation, verdict labelling
+│   ├── backtest.py        # walk-forward backtest (shared gate)
+│   ├── brief.py           # daily markdown brief
+│   ├── pipeline.py        # per-book orchestration
+│   └── cli.py             # argparse commands
 ├── scripts/
-│   └── install_scheduler.sh  # daily launchd job installer/remover
+│   └── install_scheduler.sh
 ├── tests/
-│   └── test_learning.py      # learning-loop unit tests (python3 tests/test_learning.py)
-└── data/                  # caches, models, ledger.db, scheduler.log
+│   └── test_learning.py   # unit tests (python3 tests/test_learning.py)
+└── data/                  # caches, models, ledger.db, reports/, scheduler.log
 ```
