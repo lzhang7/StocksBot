@@ -26,6 +26,11 @@ books:
         themes: [broad]
       # - ticker: XLE
       #   themes: [energy]
+    # Optional: company names for the Google News search layer (plan §2.3.1 —
+    # query by name, not just symbol; ticker letters collide with common words).
+    # names:
+    #   SPY: ["S&P 500", "US stock market"]
+    #   XLE: ["Exxon Mobil", "Chevron", "oil & gas sector"]
     fusion:
       long_threshold: 0.35         # buy when combined >= this AND p(up) >= min_ml_probability
       short_threshold: -0.35       # informational in v1 (long-only: bearish signals stay flat)

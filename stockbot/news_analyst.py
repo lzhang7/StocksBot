@@ -19,13 +19,12 @@ import json
 import logging
 import os
 import re
-from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from dataclasses import dataclass, field
 
 import requests
 
-from .actions import normalize_direction
-from .data_news import Article, USER_AGENT
+from .actions import normalize_direction, sign_of
+from .data_news import Article, USER_AGENT, article_age_days
 
 log = logging.getLogger(__name__)
 
@@ -93,9 +92,13 @@ class NewsVerdict:
 
     @property
     def score(self) -> float:
-        """Signed score in [-1, 1] used by the fusion engine."""
-        sign = {"buy": 1.0, "call": 1.0, "sell": -1.0, "put": -1.0}.get(
-            self.direction, 0.0)
+        """Signed score in [-1, 1] used by the fusion engine.
+
+        Sign comes from actions.sign_of — the single source of truth for the
+        action vocabulary (a local hardcoded map here would be a second, 
+        divergent source; that is exactly the bug class actions.py exists to
+        prevent)."""
+        sign = sign_of(self.direction)
         if sign == 0.0:
             return 0.0
         return sign * abs(self.sentiment_score) * self.conviction_weight
@@ -108,19 +111,11 @@ class NewsVerdict:
 def _articles_block(articles: list[Article], max_articles: int) -> str:
     """Numbered article list WITH ages in days (owner decision: the LLM sees
     news age relative to today for dissemination weighting)."""
-    now = datetime.now(timezone.utc)
     lines = []
     for i, a in enumerate(articles[:max_articles]):
         date = (a.published or "")[:10]
-        age = ""
-        if a.published:
-            try:
-                dt = datetime.fromisoformat(a.published)
-                if dt.tzinfo is None:
-                    dt = dt.replace(tzinfo=timezone.utc)
-                age = f", {(now - dt).days}d ago"
-            except ValueError:
-                age = ", date unknown"
+        age_days = article_age_days(a.published)
+        age = f", {int(age_days)}d ago" if age_days is not None else ", date unknown"
         summary = (a.summary or "")[:300]
         link = f" <{a.link}>" if a.link else ""
         lines.append(f"[{i + 1}] ({date}{age}) {a.title}{link}"
@@ -158,7 +153,7 @@ class NewsAnalyst:
         except Exception as e:  # noqa: BLE001
             log.warning("LLM analysis failed for %s: %s", ticker, e)
             if self.fallback_ok:
-                verdict = self._analyze_heuristic(ticker, articles)
+                verdict = self._analyze_heuristic(ticker, articles, actions)
             else:
                 raise
         self._check_citations(verdict, articles)

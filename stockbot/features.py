@@ -25,8 +25,11 @@ def _macd(close: pd.Series, fast: int = 12, slow: int = 26) -> pd.Series:
 
 
 def build_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Return (features_df, target_series) where target is the binary label
-    'close N days ahead > today's close' shifted so each row uses only past data."""
+    """Return the feature frame (columns = FEATURE_COLUMNS) for ``df``.
+
+    All features are strictly backward-looking, so each row uses only data
+    known at that date. The binary label is built separately by
+    :func:`make_target`."""
     out = pd.DataFrame(index=df.index)
     close = df["Close"].astype(float)
     vol = df["Volume"].astype(float)

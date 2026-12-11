@@ -32,7 +32,8 @@ def render_brief(report, pipeline) -> str:
 
     hidden = pipeline.ledger.hidden_tickers()
     if hidden:
-        lines.append(f"**Hidden tickers (owner):** {', '.join(sorted(hidden))}")
+        lines.append(f"**Hidden tickers (owner):** {', '.join(sorted(hidden))} "
+                     "(filtered from the tables below; still recorded in the ledger)")
         lines.append("")
 
     # --- per-book sections ---
@@ -40,7 +41,8 @@ def render_brief(report, pipeline) -> str:
     for book_name in book_names:
         book = pipeline.books[book_name]
         rows = [r for r in report.rows
-                if r.get("book") == book_name and r.get("status") != "book"]
+                if r.get("book") == book_name and r.get("status") != "book"
+                and r.get("ticker") not in hidden]
         book_rows = [r for r in report.rows
                      if r.get("book") == book_name and r.get("status") == "book"]
         equity = book_rows[0]["equity"] if book_rows else float("nan")

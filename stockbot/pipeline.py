@@ -256,13 +256,9 @@ class Pipeline:
         total_equity = 0.0
         price_histories: dict[str, pd.DataFrame] = {}
 
+        # Fetch every book's history first (cache is per-ticker, shared).
         for book in self.books.values():
             book_tickers = tickers or book.tickers
-            if not book_tickers:
-                report.notes.append(f"book {book.name}: empty universe")
-                continue
-
-            # 1) fetch history (cache is per-ticker, shared across books)
             for ticker in book_tickers:
                 if ticker in price_histories:
                     continue
@@ -276,15 +272,25 @@ class Pipeline:
                     report.notes.append(f"{ticker}: no data ({e})")
                     log.error("data fetch failed for %s: %s", ticker, e)
 
-            # 2) resolve positions (instrument-aware)
-            self._resolve_positions(price_histories, report)
+        # Position resolution + learning steps span ALL books, so they run
+        # once per cycle (not per book): resolution settles any open position
+        # regardless of book; verdict labelling keys off each verdict's own
+        # horizon column; the weight update groups resolved trades by book
+        # internally and advances a single global high-water mark.
+        self._resolve_positions(price_histories, report)
+        resolve_llm_verdicts(self.ledger, price_histories)
+        update_fusion_weights(self.ledger, self.states, self.cfg)
 
-            # 3) learning step (per-book state; verdicts labelled at their
-            #    own recorded horizon)
-            resolve_llm_verdicts(self.ledger, price_histories)
-            update_fusion_weights(self.ledger, self.states, self.cfg)
+        for book in self.books.values():
+            book_tickers = tickers or book.tickers
+            if not book_tickers:
+                report.notes.append(f"book {book.name}: empty universe")
+                continue
+
+            # 2) per-book defence: rolling hit-rate is scoped to THIS book
+            #    (one bad book must not widen another book's thresholds).
             hitrate = self.ledger.rolling_hitrate(
-                int(book.get("risk.hitrate_window", 40)))
+                int(book.get("risk.hitrate_window", 40)), book=book.name)
             maybe_defend(self.states[book.name], book.cfg, hitrate)
             self._save_state(book.name)
 

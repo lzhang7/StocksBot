@@ -103,6 +103,7 @@ def cmd_report(args):
     pipe = Pipeline(cfg)
     for book_name, book in pipe.books.items():
         stats = pipe.ledger.lifetime_stats(book=book_name)
+        total_signals = pipe.ledger.total_signal_count(book=book_name)
         hitrate = pipe.ledger.rolling_hitrate(
             int(book.get("risk.hitrate_window", 40)), book=book_name)
         equity = pipe.ledger.latest_equity(
@@ -110,7 +111,8 @@ def cmd_report(args):
         st = pipe.states[book_name]
         print(f"=== Book '{book_name}' ({book.instrument_kind}, "
               f"horizon {book.horizon_days}) ===")
-        print(f"  signals recorded : {stats.get('n', 0)}")
+        print(f"  signals recorded : {total_signals} total "
+              f"({stats.get('n', 0)} directional)")
         print(f"  resolved         : {stats.get('resolved') or 0}")
         print(f"  wins / losses    : {stats.get('wins') or 0} / {stats.get('losses') or 0}")
         print(f"  realized P&L     : ${float(stats.get('total_pnl') or 0):,.2f}")
@@ -251,16 +253,19 @@ def cmd_e2e(args):
     except Exception as e:  # noqa: BLE001
         check("news fetch + date parse", False, str(e)[:120])
 
-    # 4) LLM verdict (or heuristic fallback)
+    # 4) LLM verdict (or heuristic fallback) — vocabulary and horizon come
+    #    from the FIRST configured book, not from hardcoded literals.
     try:
         from .data_news import fetch_news
         from .news_analyst import NewsAnalyst
         analyst = NewsAnalyst(cfg)
-        t0 = (tickers or ["SPY"])[0]
+        first_book = next(iter(pipe.books.values()))
+        vocab = Pipeline._action_vocab(first_book)
+        t0 = (tickers or first_book.tickers or ["SPY"])[0]
         arts = fetch_news(t0, max_articles=12)
         v = analyst.analyze(t0, arts, float(fetched[t0]["Close"].iloc[-1]) if t0 in fetched else 0.0,
-                            21, actions=("buy",))
-        check("LLM news verdict", v.direction in ("buy", "flat", "call", "put"),
+                            first_book.horizon_days, actions=vocab)
+        check("LLM news verdict", v.direction in tuple(vocab) + ("flat",),
               f"provider={v.provider} direction={v.direction} "
               f"conviction={v.conviction:.2f} hallucination_flag={v.hallucination_flag}")
     except Exception as e:  # noqa: BLE001

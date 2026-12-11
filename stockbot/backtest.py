@@ -15,20 +15,18 @@ only predicts on unseen future dates. Features are strictly causal.
 from __future__ import annotations
 
 import logging
-import math
 from dataclasses import dataclass, field
-from datetime import date, timedelta
 
 import numpy as np
 import pandas as pd
 from sklearn.impute import SimpleImputer
 from sklearn.metrics import brier_score_loss, roc_auc_score
 
-from .actions import FLAT
+from .actions import BUY, FLAT
 from .books import Book
 from .features import FEATURE_COLUMNS, build_features, make_target
 from .fusion import FusionState, gate
-from .instruments import EquityLong
+from .instruments import EquityLong, _business_days_ahead
 from .ml_model import _make_magnitude_model, _make_model
 
 log = logging.getLogger(__name__)
@@ -48,20 +46,15 @@ class TickerResult:
     exits: dict = field(default_factory=dict)   # exit_reason -> count
 
 
-def _business_day(d: date, n: int) -> date:
-    """n trading days after d (weekends skipped; holidays not — the market
-    calendar lives in the price history, and a deadline landing on a holiday
-    simply resolves at the next tradeable bar)."""
-    added = 0
-    while added < n:
-        d += timedelta(days=1)
-        if d.weekday() < 5:
-            added += 1
-    return d
+def _causal_ann_vol(close: pd.Series, window: int = 21) -> pd.Series:
+    """Rolling annualized vol per bar, using ONLY data up to that bar
+    (matches the live pipeline's trailing-vol sizing input)."""
+    rets = close.astype(float).pct_change()
+    return rets.rolling(window).std() * np.sqrt(252)
 
 
 def backtest_ticker(df: pd.DataFrame, book: Book, ticker: str,
-                    start_equity: float = 100000.0) -> TickerResult:
+                    start_equity: float | None = None) -> TickerResult:
     """Walk-forward backtest of one ticker for one book's strategy.
 
     Entry gate: ``fusion.gate`` — the exact function the live pipeline uses
@@ -71,6 +64,8 @@ def backtest_ticker(df: pd.DataFrame, book: Book, ticker: str,
     """
     cfg = book.cfg
     horizon = book.horizon_days
+    if start_equity is None:
+        start_equity = float(cfg.get("risk.starting_equity", 100000.0))
     res = TickerResult(ticker=ticker)
 
     feats = build_features(df)
@@ -107,12 +102,12 @@ def backtest_ticker(df: pd.DataFrame, book: Book, ticker: str,
         long_threshold=float(cfg.get("fusion.long_threshold", 0.35)),
         short_threshold=float(cfg.get("fusion.short_threshold", -0.35)),
     )
-    long_action = "buy" if book.instrument_kind == "equity-long" else FLAT
+    long_action = BUY if book.instrument_kind == "equity-long" else FLAT
     instrument = EquityLong(cfg)
+    ann_vol_series = _causal_ann_vol(df["Close"])
 
     slip_bps = float(cfg.get("execution.equity_slippage_bps", 5.0))
     comm_ps = float(cfg.get("execution.commission_per_share", 0.0))
-    frac = float(cfg.get("risk.risk_fraction_per_trade", 0.02))
     stop_fraction = float(cfg.get("risk.stop_fraction", 0.0) or 0.0)
 
     test_index = Xv.index[split:]
@@ -162,9 +157,20 @@ def backtest_ticker(df: pd.DataFrame, book: Book, ticker: str,
                 short_action=None,
             )
             if action != FLAT:
-                budget = equity * frac
-                shares = int(budget // spot) if spot > 0 else 0
-                if shares > 0:
+                # Sizing goes through the SAME instrument the live pipeline
+                # uses (dollar budget + inverse-vol scaling + per-order cap),
+                # so backtest and live cannot diverge on size either. The
+                # trailing vol is causal per test bar (matches live's
+                # trailing-window input). NOTE: max_open_positions is a
+                # cross-ticker cap; a per-ticker backtest can only enforce
+                # max_positions_per_ticker (accepted divergence, documented).
+                av = ann_vol_series.get(dt, np.nan)
+                size = instrument.size(
+                    signal_score=combined, spot=spot, equity=equity,
+                    open_positions=0 if position is None else 1,
+                    open_for_ticker=0,
+                    ann_vol=None if not np.isfinite(av) else float(av))
+                if size.shares > 0:
                     fill = spot * (1.0 + slip_bps / 10_000.0)
                     target_price = None
                     if mag_pipe is not None:
@@ -174,11 +180,11 @@ def backtest_ticker(df: pd.DataFrame, book: Book, ticker: str,
                                 target_price = round(fill * (1.0 + fwd), 2)
                         except Exception:  # noqa: BLE001
                             target_price = None
-                    deadline = _business_day(
-                        dt.date() if hasattr(dt, "date") else dt, horizon).isoformat()
+                    deadline = _business_days_ahead(
+                        horizon, start=dt.date() if hasattr(dt, "date") else dt)
                     stop_price = (fill * (1.0 - stop_fraction)
                                   if stop_fraction else None)
-                    position = (shares, fill, target_price, deadline, stop_price)
+                    position = (size.shares, fill, target_price, deadline, stop_price)
                     res.n_signals += 1
 
     res.equity_final = round(equity, 2)
@@ -193,9 +199,13 @@ def _fwd_ret(index, df: pd.DataFrame, horizon: int) -> pd.Series:
 
 
 def run_backtest(books: dict[str, Book], histories: dict[str, pd.DataFrame],
-                 start_equity: float = 100000.0) -> list[TickerResult]:
+                 start_equity: float | None = None) -> list[TickerResult]:
     """Backtest every book over its own universe. Returns one result per
-    (book, ticker); ``TickerResult.ticker`` is prefixed with the book name."""
+    (book, ticker); ``TickerResult.ticker`` is prefixed with the book name.
+
+    Each book is backtested from ITS OWN configured starting equity unless an
+    explicit ``start_equity`` override is given.
+    """
     results: list[TickerResult] = []
     for book in books.values():
         for ticker in book.tickers:

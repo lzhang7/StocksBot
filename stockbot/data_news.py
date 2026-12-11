@@ -10,10 +10,9 @@ import logging
 import re
 import xml.etree.ElementTree as ET
 from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 import requests
-from datetime import timedelta
 
 log = logging.getLogger(__name__)
 
@@ -67,22 +66,38 @@ def _parse_date(value: str) -> str:
     return value
 
 
+def _parse_any_date(value: str) -> datetime | None:
+    """Best-effort parse of any date shape we've seen in the wild; returns a
+    tz-aware UTC datetime, or None when unparseable. Never raises."""
+    if not value:
+        return None
+    try:
+        dt = datetime.fromisoformat(value)
+    except ValueError:
+        dt = None
+    if dt is None:
+        try:
+            from email.utils import parsedate_to_datetime
+            dt = parsedate_to_datetime(value)
+        except (TypeError, ValueError):
+            return None
+    if dt is None:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
 def article_age_days(published: str, now: datetime | None = None) -> float | None:
     """Age of an article in days, or None if the date is unparseable.
 
     The recency window (owner decision: 7d preferred, 28d fallback) filters
     on this — an unparseable date is treated as UNKNOWN age, never as
-    'infinite age', so unknown-date articles are kept but flagged by the
-    caller if it wants strictness.
+    'infinite age', so unknown-date articles are kept (they sort last).
     """
-    if not published:
+    dt = _parse_any_date(published)
+    if dt is None:
         return None
-    try:
-        dt = datetime.fromisoformat(published)
-    except ValueError:
-        return None
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
     now = now or datetime.now(timezone.utc)
     return (now - dt).total_seconds() / 86400.0
 
@@ -184,6 +199,36 @@ def fetch_yfinance_news(ticker: str) -> list[Article]:
         return []
 
 
+def apply_recency_window(articles: list[Article], recency_days: int | None,
+                         fallback_recency_days: int | None,
+                         max_articles: int) -> list[Article]:
+    """Pure recency filter (owner decision #7): keep articles within
+    ``recency_days``; if fewer than ``max_articles`` survive, widen to
+    ``fallback_recency_days`` (e.g. 7 -> 28). Articles with unparseable or
+    missing dates are treated as UNKNOWN age and always kept (they sort
+    last) — never silently dropped, never crashing the fetch.
+    """
+    ordered = list(articles)
+    if recency_days is not None:
+        cutoff = datetime.now(timezone.utc) - timedelta(days=recency_days)
+        recent = [a for a in ordered
+                  if _within(a.published, cutoff)]
+        if fallback_recency_days is not None and len(recent) < max_articles:
+            cutoff2 = datetime.now(timezone.utc) - timedelta(days=fallback_recency_days)
+            recent = [a for a in ordered if _within(a.published, cutoff2)]
+        ordered = recent
+    # Newest first; unknown-date articles sort last.
+    ordered.sort(key=lambda a: a.published or "", reverse=True)
+    return ordered[:max_articles]
+
+
+def _within(published: str, cutoff) -> bool:
+    """True when an article is at least as new as ``cutoff``. Unknown dates
+    pass (kept, sorted last) — a missing date must never delete a headline."""
+    dt = _parse_any_date(published)
+    return dt is None or dt >= cutoff
+
+
 def fetch_news(ticker: str, use_yahoo_rss: bool = True, max_articles: int = 25,
                recency_days: int | None = None,
                fallback_recency_days: int | None = None,
@@ -194,8 +239,7 @@ def fetch_news(ticker: str, use_yahoo_rss: bool = True, max_articles: int = 25,
     Recency window (owner decision #7): when ``recency_days`` is set, prefer
     articles within that window; if fewer than ``max_articles`` survive, widen
     to ``fallback_recency_days`` (e.g. 7 -> 28). Articles with unparseable
-    dates are kept only when the window is wide enough to matter (they sort
-    last), never silently dropped.
+    dates are kept (they sort last), never silently dropped.
     """
     articles: list[Article] = []
     seen: set[str] = set()
@@ -217,26 +261,8 @@ def fetch_news(ticker: str, use_yahoo_rss: bool = True, max_articles: int = 25,
         q = google_query or ticker
         _add(fetch_google_news(q, recency_days=recency_days))
 
-    ordered = list(articles)
-    if recency_days is not None:
-        cutoff = datetime.now(timezone.utc) - timedelta(days=recency_days)
-        recent = [a for a in ordered
-                  if a.published == "" or _dt_of(a.published) >= cutoff]
-        if fallback_recency_days is not None and len(recent) < max_articles:
-            cutoff2 = datetime.now(timezone.utc) - timedelta(days=fallback_recency_days)
-            recent = [a for a in ordered
-                      if a.published == "" or _dt_of(a.published) >= cutoff2]
-        ordered = recent
-    # Newest first.
-    ordered.sort(key=lambda a: a.published or "", reverse=True)
-    return ordered[:max_articles]
-
-
-def _dt_of(iso: str) -> datetime:
-    dt = datetime.fromisoformat(iso)
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt
+    return apply_recency_window(articles, recency_days,
+                                fallback_recency_days, max_articles)
 
 
 def articles_to_prompt_payload(articles: list[Article]) -> list[dict]:

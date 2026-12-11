@@ -288,6 +288,79 @@ def test_verdict_labelling_uses_own_horizon():
     print("test_verdict_labelling_uses_own_horizon: OK")
 
 
+def test_recency_window_keeps_unknown_dates():
+    """Regression: an unparseable/missing date must never crash the news
+    fetch nor silently delete the article (the recency filter used to call
+    a strict ISO parse that raised ValueError on raw date strings)."""
+    from stockbot.data_news import Article, apply_recency_window
+    from datetime import datetime, timezone, timedelta
+    now = datetime.now(timezone.utc)
+    arts = [
+        Article("X", "fresh", "", "", (now - timedelta(days=2)).isoformat()),
+        Article("X", "stale", "", "", (now - timedelta(days=40)).isoformat()),
+        Article("X", "unknown-date", "", "", "not-a-date"),   # raw junk
+        Article("X", "no-date", "", "", ""),                    # empty
+    ]
+    out = apply_recency_window(arts, recency_days=7,
+                               fallback_recency_days=28, max_articles=25)
+    titles = [a.title for a in out]
+    assert "fresh" in titles, titles
+    assert "stale" not in titles, titles
+    # Unknown-date articles are kept (never dropped, never crash); the
+    # empty-date article sorts last (empty string sorts lowest, reversed).
+    assert "unknown-date" in titles and "no-date" in titles, titles
+    assert titles[-1] == "no-date", titles
+    print("test_recency_window_keeps_unknown_dates: OK")
+
+
+def test_rolling_hitrate_book_isolation():
+    """Per-book defence requires per-book hit-rate: resolved trades in one
+    book must not widen or clear another book's defence."""
+    led = _tmp_ledger()
+    for book, pnl in (("core", 100.0), ("core", -50.0), ("months", -999.0)):
+        sid = led.record_signal(
+            ticker="TEST", action="buy", status="open", ml_prob_up=0.7,
+            ml_score=0.4, llm_score=0.0, llm_direction="flat",
+            llm_conviction=0.5, combined=0.2, contracts=0, shares=10,
+            spot=100.0, premium=100.0, mode="shadow", book=book)
+        led.resolve_signal(sid, exit_spot=100.0, exit_premium=100.0,
+                           outcome_direction="up", pnl=pnl, status="resolved")
+    assert led.rolling_hitrate(40, book="core") == 0.5
+    assert led.rolling_hitrate(40, book="months") == 0.0
+    assert led.rolling_hitrate(40) is not None  # unscoped still works
+    assert led.total_signal_count(book="core") == 2
+    print("test_rolling_hitrate_book_isolation: OK")
+
+
+def test_brief_filters_hidden_tickers():
+    """Owner decision #8: Hide filters the Today view (the brief) while the
+    ledger keeps recording."""
+    import types
+    from stockbot.brief import render_brief
+    from stockbot.pipeline import RunReport
+    from stockbot.books import Book, UniverseEntry
+    from stockbot.config import Config
+    led = _tmp_ledger()
+    led.hide("SECRET")
+    book = Book(name="core", cfg=Config(raw={}),
+                universe=[UniverseEntry("SECRET"), UniverseEntry("VISIBLE")])
+    pipe = types.SimpleNamespace(
+        ledger=led, books={"core": book}, states={})
+    report = RunReport()
+    report.add(ticker="SECRET", book="core", status="ok", action="buy",
+               combined=0.5, ml_p_up=0.7)
+    report.add(ticker="VISIBLE", book="core", status="ok", action="flat",
+               combined=0.1, ml_p_up=0.5)
+    md = render_brief(report, pipe)
+    # The hidden ticker must not appear in the signal table body;
+    # the visible one must. The header still mentions it (owner info).
+    table = md.split("| Ticker")[1]
+    assert "VISIBLE" in table
+    assert "SECRET" not in table
+    assert "Hidden tickers" in md
+    print("test_brief_filters_hidden_tickers: OK")
+
+
 if __name__ == "__main__":
     logging.disable(logging.WARNING)
     test_weights_learn_once()
@@ -302,4 +375,7 @@ if __name__ == "__main__":
     test_gmt_date_parses()
     test_ledger_v2_migration_additive()
     test_verdict_labelling_uses_own_horizon()
+    test_recency_window_keeps_unknown_dates()
+    test_rolling_hitrate_book_isolation()
+    test_brief_filters_hidden_tickers()
     print("all tests passed")

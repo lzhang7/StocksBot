@@ -322,6 +322,14 @@ loss. Scheduler verified firing post-rename.
   the data layer; verdict schema gained causal_chain + cited_urls with
   hallucination flagging (guard fired on real LM Studio output during E2E).
 
+**Pre-Phase-2 hardening pass — ✅ done 2026-12-10.**
+Debug/drift/tech-debt audit between phases: 9 fixes (NOTES.md bugs 22–30),
+notably per-book defence isolation, a news-fetch crash on malformed dates,
+backtest sizing now sharing `EquityLong.size()` with live, and the Hide list
+actually filtering the Today view. Tests 12→15; live E2E re-verified 5/5.
+Open observation: the launchd job has never fired (`runs = 0`) — verify
+tomorrow 13:30; RunAtLoad catch-up (NOTES idea #7) remains open.
+
 **Phase 2 — Dashboard + news-history evaluation.**
 Local web page per §3.3 (views: Today / Book / Health / Setup). Evaluate archived
 news sources for a true news-leg backtest (owner go-ahead needed; free tiers first).

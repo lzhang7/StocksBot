@@ -21,8 +21,8 @@ log = logging.getLogger(__name__)
 @dataclass
 class Fill:
     ticker: str
-    action: str          # call | put
-    contracts: int
+    action: str          # buy | sell | call | put | flat (see actions.py)
+    contracts: int       # share count for equity fills; contract count for options
     strike: float
     expiration: str
     fill_price: float    # per share

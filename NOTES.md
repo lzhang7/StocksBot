@@ -48,6 +48,67 @@ What Phase 1 added:
 - **CLI**: `e2e` (5-layer foundation check), `hide`/`unhide`, per-book
   `report`/`state`/`backtest`.
 
+## Pre-Phase-2 hardening pass (2026-12-10)
+
+A debug / drift / tech-debt audit between Phase 1 and Phase 2. Findings fixed:
+
+22. **Per-book defence leak**: `pipeline.run` called `ledger.rolling_hitrate()`
+    without the `book=` scope, so the defence threshold would have been driven
+    by a BLEND of every book's resolved trades (including legacy options rows)
+    — violating the per-book isolation principle the whole v2 schema exists for.
+    Latent while one book exists; a live bug the moment a second book ships.
+    Fixed (`book=book.name`); regression test added.
+23. **News fetch crash on malformed dates**: `fetch_news`'s recency filter
+    called a strict ISO parse (`_dt_of`) that raised `ValueError` on any
+    date string the normalizer couldn't canonicalize — contradicting its own
+    docstring ("unknown-date articles are kept") and able to take down a
+    whole daily run. Extracted a pure, never-raising `apply_recency_window`
+    + `_parse_any_date`; unknown dates are kept and sort last. Regression test added.
+24. **Backtest/live sizing divergence**: the backtest gate was shared with
+    live (Phase 1) but its *sizing* was an inline reimplementation
+    (`budget // spot`) that ignored inverse-vol scaling, `max_shares_per_order`
+    and the position caps. Now the backtest calls the same `EquityLong.size()`
+    with a causal trailing-vol input per test bar. Accepted residual divergence
+    (documented in code): `max_open_positions` is a cross-ticker cap, which a
+    per-ticker backtest cannot enforce.
+25. **Second sign-map in `NewsVerdict.score`**: hardcoded
+    `{"buy":1,"call":1,...}` instead of `actions.sign_of` — exactly the
+    duplicated-source-of-truth bug class `actions.py` exists to prevent. Now
+    routes through `sign_of`.
+26. **Heuristic fallback ignored the book vocabulary**: `analyze()` called
+    `_analyze_heuristic` without the book's `actions`, so a future options
+    book would have gotten heuristic verdicts in equity vocabulary. Passthrough added.
+27. **E2E check 4 hardcoded literals** (`21, actions=("buy",)`) — now derives
+    horizon + vocabulary from the first configured book.
+28. **Hide was write-only**: the `hidden` table and CLI existed but nothing
+    consumed them — plan §3.2 promises hides filter the Today view. The brief
+    now filters hidden tickers from the signal table (header still lists them;
+    the ledger keeps recording). Regression test added.
+29. **Redundant per-book learning work**: `resolve_llm_verdicts` and
+    `update_fusion_weights` are global operations but were called once per
+    book inside the cycle loop (the weight update even advanced the global
+    high-water mark on the first book's iteration). Hoisted to run once per
+    cycle, before the book loop.
+30. **Misleading `report` output**: "signals recorded: 0" while the ledger
+    held 16 vetoed rows (`lifetime_stats` counts directional rows only). Added
+    `ledger.total_signal_count`; the report now shows both counts. Also swept:
+    stale `features.build_features` docstring, stale `Fill` comment, duplicate
+    `datetime` import in `data_news`, dead `_business_day` duplicate in
+    `backtest.py` (now imports the instruments helper), dead `article_age_days`
+    (now used by `_articles_block`), hardcoded 100k backtest starting equity
+    (now per-book config), and `config.yaml` gained a commented `names:`
+    example documenting the company-name search queries (plan §2.3.1).
+
+Test suite: 12 → 15 (all passing). Live E2E re-verified 5/5 after the changes;
+`run.py backtest` and `run.py report` re-run clean.
+
+**Observation — scheduler has never fired**: `launchctl print` shows
+`com.stockbot.daily` loaded but `runs = 0`, "never exited", and
+`data/scheduler.log` does not exist. The job was (re)installed after today's
+13:30 slot, so its first automatic fire should be tomorrow 13:30 — verify it
+appears in the log then. This is the concrete motivation for NOTES idea #7
+(RunAtLoad catch-up), which remains open.
+
 ## Bugs fixed in the Phase 1 review
 
 15. `test_verdict_dedupe` hardcoded `today = "2026-12-06"` while

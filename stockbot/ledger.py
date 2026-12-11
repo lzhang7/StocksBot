@@ -208,6 +208,19 @@ class Ledger:
         hits = sum(1 for r in directional if r["pnl"] > 0)
         return hits / len(directional)
 
+    def total_signal_count(self, book: str | None = None) -> int:
+        """Count of ALL signal rows for a book (including flat/vetoed),
+        for honest reporting in the CLI (lifetime_stats counts directional
+        rows only)."""
+        with self._conn() as c:
+            if book is None:
+                row = c.execute("SELECT COUNT(*) n FROM signals").fetchone()
+            else:
+                row = c.execute(
+                    "SELECT COUNT(*) n FROM signals WHERE book=? OR (book IS NULL AND ?='options_v1')",
+                    (book, book)).fetchone()
+        return int(row["n"]) if row else 0
+
     def lifetime_stats(self, book: str | None = None) -> dict:
         with self._conn() as c:
             if book is None:
