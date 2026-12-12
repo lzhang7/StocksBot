@@ -285,7 +285,6 @@ def cmd_e2e(args):
         report = pipe.run(tickers=tickers)
         from .brief import write_brief
         path = write_brief(report, pipe, cfg.data_dir / "reports")
-        n_signals = pipe.ledger.lifetime_stats().get("n", 0)
         check("full cycle + ledger + brief", path.exists(),
               f"run #{pipe.ledger.get_state('run_count', 0)}, {len(report.rows)} row(s), brief at {path}")
     except Exception as e:  # noqa: BLE001

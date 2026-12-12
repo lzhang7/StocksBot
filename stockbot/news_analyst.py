@@ -23,7 +23,7 @@ from dataclasses import dataclass, field
 
 import requests
 
-from .actions import normalize_direction, sign_of
+from .actions import sign_of
 from .data_news import Article, USER_AGENT, article_age_days
 
 log = logging.getLogger(__name__)

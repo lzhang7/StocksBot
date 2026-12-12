@@ -251,7 +251,7 @@ def test_ledger_v2_migration_additive():
             resolved_ts TEXT)""")
         c.execute("""CREATE TABLE equity_curve (ts TEXT NOT NULL, equity REAL NOT NULL)""")
         c.execute("INSERT INTO signals(ts,ticker,action,status) VALUES('2026-01-01','OLD','call','vetoed')")
-    led = Ledger(path)  # opens -> migrates
+    Ledger(path)  # opens -> migrates
     with sqlite3.connect(path) as c:
         cols = {r[1] for r in c.execute("PRAGMA table_info(signals)")}
         assert {"book", "instrument", "shares", "target_price",

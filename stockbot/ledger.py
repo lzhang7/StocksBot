@@ -397,9 +397,11 @@ class Ledger:
                    "FROM llm_verdicts")
             where, args = [], []
             if book is not None:
-                where.append("book=?"); args.append(book)
+                where.append("book=?")
+                args.append(book)
             if ticker is not None:
-                where.append("ticker=?"); args.append(ticker)
+                where.append("ticker=?")
+                args.append(ticker)
             if where:
                 sql += " WHERE " + " AND ".join(where)
             row = c.execute(sql, args).fetchone()
@@ -427,9 +429,11 @@ class Ledger:
             sql = "SELECT * FROM model_runs"
             where, args = [], []
             if ticker is not None:
-                where.append("ticker=?"); args.append(ticker)
+                where.append("ticker=?")
+                args.append(ticker)
             if book is not None:
-                where.append("book=?"); args.append(book)
+                where.append("book=?")
+                args.append(book)
             if where:
                 sql += " WHERE " + " AND ".join(where)
             sql += " ORDER BY id DESC LIMIT ?"
@@ -458,9 +462,11 @@ class Ledger:
             sql = "SELECT * FROM owner_notes"
             where, args = [], []
             if book is not None:
-                where.append("book=?"); args.append(book)
+                where.append("book=?")
+                args.append(book)
             if ticker is not None:
-                where.append("ticker=?"); args.append(ticker)
+                where.append("ticker=?")
+                args.append(ticker)
             if where:
                 sql += " WHERE " + " AND ".join(where)
             sql += " ORDER BY id DESC LIMIT ?"
@@ -491,9 +497,11 @@ class Ledger:
             sql = "SELECT * FROM llm_verdicts WHERE substr(ts,1,10)=?"
             args: list = [day]
             if ticker is not None:
-                sql += " AND ticker=?"; args.append(ticker)
+                sql += " AND ticker=?"
+                args.append(ticker)
             if book is not None:
-                sql += " AND book=?"; args.append(book)
+                sql += " AND book=?"
+                args.append(book)
             sql += " ORDER BY id ASC"
             return [dict(r) for r in c.execute(sql, args)]
 
