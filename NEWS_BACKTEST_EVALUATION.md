@@ -56,8 +56,14 @@ possible.*
 
 ## Decision requested from the owner
 
-- [ ] Approve building the Google News RSS historical adapter +
-      `news-backtest` harness (free, keyless)?
+- [x] Approve building the Google News RSS historical adapter +
+      `news-backtest` harness (free, keyless)? — **APPROVED 2026-12-13,
+      BUILT and live-run same day** (`stockbot/news_backtest.py`,
+      `run.py news-backtest`). First 12-month SPY+XLE measurement: 45% hit-rate
+      vs 45% always-long baseline (20 scored windows) — no measurable standalone
+      news-leg edge at this sample size; corpus accumulates via shadow mode.
 - [ ] Approve registering a free Finnhub account for the 1-year per-ticker
-      history check?
-- [ ] Defer GDELT / Alpha Vantage until the first two prove out?
+      history check? — **DEFERRED 2026-12-13** (owner: no signups).
+- [x] Defer GDELT / Alpha Vantage until the first two prove out? — **DEFERRED
+      2026-12-13** (GDELT IP-block incident stands; revisit only if the RSS
+      path proves insufficient).

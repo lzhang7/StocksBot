@@ -82,6 +82,7 @@ _DEFAULTS: dict[str, Any] = {
     },
     "backtest": {"days": 252, "history_period": "5y"},
     "web": {"host": "127.0.0.1", "port": 8420},
+    "scheduler": {"catchup_hours": 20},
 }
 
 

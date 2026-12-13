@@ -340,14 +340,30 @@ overlay (universe/knobs), never around the CLI's ownership. Archived-news
 evaluation: `NEWS_BACKTEST_EVALUATION.md` — Google News RSS keyless historical
 queries verified working (`after:`/`before:`, ~100 items/query cap); Finnhub
 free tier (1y company news) and GDELT (free, strict rate limits) as secondary
-sources. **Owner go-ahead needed** before adapters/harness are built.
+sources. Owner go-ahead given 2026-12-13 for the keyless path only (no signups):
+the RSS historical adapter + harness shipped as Phase 3A (see below); Finnhub
+and GDELT remain deferred.
 
-**Phase 3 — Extensions, picked by observed edge.**
-- Months-scale (2mo+) book — the architecture already supports it as config.
+**Phase 3A — News-leg validation + scheduler resilience. ✅ executed 2026-12-13.**
+- News-leg backtest harness shipped (`run.py news-backtest`): keyless Google News RSS
+  historical windows, same analyst prompt, live outcome convention, always-long baseline.
+  First measurement: 45% vs 45% baseline (20 scored windows, SPY+XLE, 12mo) — no
+  standalone news-leg edge yet; the honest baseline the plan predicted (NOTES: "AUCs near
+  0.5 are the honest baseline"). Finnhub/GDELT deferred per owner (no signups).
+- Scheduler resilience closed (NOTES idea #7): `run.py catchup` + RunAtLoad recovers
+  missed runs; launchd fire verified live 2026-12-13 13:30.
+- Universe expanded: XLE (energy theme) + owner-curated search names; theme rollup live.
+- Two-book isolation regression test at the pipeline level (63d book smoke).
+
+**Phase 3B — Extensions, picked by observed edge.**
+- Months-scale (2mo+) book as a live book — the architecture already supports it as
+  config; the isolation smoke test now covers it offline.
 - Puts/shorts/options as additional instruments.
 - Multi-horizon ensemble fusion (NOTES idea #5).
 - Fidelity order-sheet assist mode (NOTES idea #1a) — plain stock orders are trivially
   placeable by hand; the brief's card format maps 1:1 to an order ticket.
+- News-leg trust calibration once the shadow corpus + backtest corpus mature
+  (e.g. per-theme verdict outcome rates in the Health view).
 
 ---
 

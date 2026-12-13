@@ -40,8 +40,10 @@ pip install -r requirements.txt
 
 python run.py e2e              # end-to-end foundation check (5 layers)
 python run.py backtest         # walk-forward ML backtest per book
+python run.py news-backtest    # news-leg backtest: Google News RSS history vs realized outcomes
 python run.py train            # fetch data + train models (all books)
 python run.py run              # full daily cycle in SHADOW mode + daily brief
+python run.py catchup          # run only if the last successful cycle is stale (>20h)
 python run.py report           # per-book performance + learned parameters
 python run.py state            # per-book fusion weights/thresholds
 python run.py hide SPY         # owner hide-list (buy/sell happens outside)
@@ -150,8 +152,11 @@ owned by the pipeline.
 
 `./scripts/install_scheduler.sh [HH:MM]` installs the launchd job
 `com.stockbot.daily` (default **13:30 local** = 30 min after US market close).
-Logs go to `data/scheduler.log`. Remove with `--remove`. launchd only fires
-while the Mac is awake.
+Logs go to `data/scheduler.log`. Remove with `--remove`. The job runs
+`run.py catchup`, which executes the full cycle only when the last successful
+run is older than `scheduler.catchup_hours` (default 20h); with `RunAtLoad`
+in the plist, runs missed while the Mac slept are recovered at next login/wake
+(launchd's calendar trigger alone does not fire for missed slots).
 
 ## Going live (deliberately hard)
 
@@ -173,8 +178,13 @@ manually) is the recommended path. See `NOTES.md`.
   0.5 are common (SPY currently validates at ~0.36–0.50 depending on window).
   The gating thresholds exist precisely so the bot stays flat when edge is
   weak — `flat` is a first-class signal.
-- Backtests cover the ML leg only (historical news is unavailable); the
-  search layer accumulates the news→outcome corpus in shadow mode instead.
+- The ML backtest (`run.py backtest`) covers the ML leg only. The news leg now
+  has a historical harness too (`run.py news-backtest`, keyless Google News RSS
+  `after:`/`before:` windows) — but it is a **sanity check, not ground truth**:
+  ~100 items/query cap biases busy months, RSS carries headlines only, and there
+  is no point-in-time guarantee. The shadow-mode ledger corpus remains the
+  primary validation channel. First measurement (2026-12-13): 45% hit-rate vs
+  45% always-long baseline — no standalone news-leg edge yet at this sample size.
 - The Google News RSS adapter is unofficial and can change or rate-limit;
   adapters are pluggable and fail soft to the other sources.
 - Nothing here is financial advice. Size positions so a total loss is
@@ -203,6 +213,7 @@ stockbot/
 │   ├── ledger.py          # SQLite: signals, verdicts, equity, state, hidden
 │   ├── feedback.py        # per-book weight adaptation, verdict labelling
 │   ├── backtest.py        # walk-forward backtest (shared gate)
+│   ├── news_backtest.py   # news-leg backtest harness (Phase 3A)
 │   ├── brief.py           # daily markdown brief
 │   ├── pipeline.py        # per-book orchestration
 │   ├── web.py             # Phase 2 dashboard API (FastAPI)

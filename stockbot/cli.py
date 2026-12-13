@@ -10,6 +10,9 @@ Commands:
   e2e                            End-to-end foundation check (plan §2.2): fetch ->
                                    train -> backtest -> news synthesis -> brief
   hide TICKER / unhide TICKER     Owner hide-list (plan §3.2; buy/sell happens outside)
+  news-backtest [--months N]      News-leg backtest harness (Phase 3A): Google News RSS
+                                   historical windows -> same analyst prompt -> realized
+                                   outcomes; reports hit-rate vs always-long baseline
   web [--host H] [--port P]       Local dashboard (Phase 2, plan §3.3): Today / Book /
                                    Health / Setup views over the same ledger; binds
                                    127.0.0.1 by default
@@ -34,7 +37,8 @@ def _setup_logging(verbose: bool):
     )
 
 
-def cmd_run(args):
+def _do_run(args):
+    """Shared full-cycle runner (used by `run` and `catchup`)."""
     cfg = load_config(args.config)
     tickers = args.tickers.split(",") if args.tickers else None
     pipe = Pipeline(cfg, live=args.live)
@@ -50,6 +54,38 @@ def cmd_run(args):
             print("\n(note: --live was requested but config execution.mode=shadow; "
                   "staying in shadow mode)")
         print("\nShadow mode: suggestions simulated, no real orders.")
+    # Catch-up marker (NOTES idea #7): `catchup` only runs a full cycle when
+    # the last successful one is older than the staleness threshold.
+    import time as _time
+    pipe.ledger.set_state("last_successful_run", _time.time())
+
+
+def cmd_run(args):
+    _do_run(args)
+
+
+def cmd_catchup(args):
+    """Scheduler resilience (NOTES idea #7): run the full daily cycle ONLY if
+    the last successful run is older than ``catchup_hours`` (default 20). With
+    RunAtLoad in the launchd plist this recovers runs missed while the Mac was
+    asleep or shut down — launchd's StartCalendarInterval does not fire for
+    missed calendar slots."""
+    import time as _time
+
+    cfg = load_config(args.config)
+    from .ledger import Ledger
+    ledger = Ledger(cfg.db_path)
+    threshold_h = float(cfg.get("scheduler.catchup_hours", 20))
+    last = ledger.get_state("last_successful_run", None)
+    if last is not None:
+        age_h = (_time.time() - float(last)) / 3600.0
+        if age_h < threshold_h:
+            print(f"catchup: skipping — last successful run {age_h:.1f}h ago "
+                  f"(< {threshold_h:.0f}h threshold)")
+            return 0
+    age = "never" if last is None else f"{(_time.time() - float(last)) / 3600.0:.1f}h ago"
+    print(f"catchup: last successful run {age} — running full cycle")
+    return _do_run(args)
 
 
 def cmd_train(args):
@@ -295,6 +331,44 @@ def cmd_e2e(args):
     return 1 if n_fail else 0
 
 
+def cmd_news_backtest(args):
+    """News-leg backtest harness (Phase 3A). Keyless Google News RSS
+    historical windows; the SAME analyst prompt the live pipeline uses;
+    outcomes labelled with the live convention. See NEWS_BACKTEST_EVALUATION
+    .md for the honest caveats (sample bias, headlines-only, no point-in-time
+    guarantee)."""
+    from .news_backtest import run_news_backtest, summarize
+
+    cfg = load_config(args.config)
+    pipe = Pipeline(cfg)
+    tickers = args.tickers.split(",") if args.tickers else None
+    outcomes = run_news_backtest(
+        pipe, tickers=tickers, months=args.months,
+        sleep_s=args.sleep, refresh=args.refresh)
+    s = summarize(outcomes)
+    print(f"=== news-leg backtest: {s['windows']} window(s), "
+          f"{s['scored']} scored ===")
+    if not s["by_ticker"]:
+        print("  (no windows ran — check tickers / network)")
+        return 1
+    print(f"{'ticker':<8}{'windows':>8}{'scored':>8}{'hit%':>8}"
+          f"{'articles':>10}{'flagged':>9}{'no-news':>9}")
+    for t, st in sorted(s["by_ticker"].items()):
+        hit = (st["hits"] / st["scored"] * 100) if st["scored"] else float("nan")
+        print(f"{t:<8}{st['windows']:>8}{st['scored']:>8}{hit:>8.1f}"
+              f"{st['articles']:>10}{st['flagged']:>9}"
+              f"{st['no_news']:>9}")
+    if s["hit_rate"] is not None:
+        print(f"overall hit-rate: {s['hit_rate'] * 100:.1f}% "
+              f"(always-long baseline: {s['always_long_baseline'] * 100:.1f}%)")
+    print(f"pending windows: {s['pending']} | flat verdicts: {s['flat_verdicts']}"
+          f" | hallucination-flagged: {s['hallucination_flagged']}")
+    print("\nCaveats (NEWS_BACKTEST_EVALUATION.md): ~100 items/query cap biases"
+          " busy months;\nheadlines only; no point-in-time guarantee. The shadow-"
+          "mode ledger corpus remains\nthe primary validation channel.")
+    return 0
+
+
 def cmd_web(args):
     cfg = load_config(args.config)
     import uvicorn
@@ -340,6 +414,14 @@ def main(argv=None):
     p_run.add_argument("--tickers", default=None, help="override universe, e.g. AAPL,NVDA")
     p_run.set_defaults(func=cmd_run)
 
+    p_catch = sub.add_parser("catchup",
+                             help="run the daily cycle only if the last one is stale "
+                                  "(scheduler resilience, NOTES idea #7)")
+    p_catch.add_argument("--live", action="store_true",
+                         help="attempt REAL orders (requires broker creds; fails closed)")
+    p_catch.add_argument("--tickers", default=None, help="override universe")
+    p_catch.set_defaults(func=cmd_catchup)
+
     p_train = sub.add_parser("train", help="fetch data and train ML models")
     p_train.set_defaults(func=cmd_train)
 
@@ -365,6 +447,17 @@ def main(argv=None):
     p_hide.add_argument("--note", default="")
     p_hide.add_argument("--remove", action="store_true", help="unhide instead")
     p_hide.set_defaults(func=cmd_hide)
+
+    p_nb = sub.add_parser("news-backtest",
+                          help="news-leg backtest harness (Phase 3A)")
+    p_nb.add_argument("--tickers", default=None, help="comma-separated override")
+    p_nb.add_argument("--months", type=int, default=12,
+                      help="how many calendar months back (default 12)")
+    p_nb.add_argument("--sleep", type=float, default=2.0,
+                      help="seconds between feed requests (pacing)")
+    p_nb.add_argument("--refresh", action="store_true",
+                      help="re-fetch windows instead of using the cache")
+    p_nb.set_defaults(func=cmd_news_backtest)
 
     p_web = sub.add_parser("web", help="local dashboard (Phase 2)")
     p_web.add_argument("--host", default=None, help="bind address (default 127.0.0.1)")

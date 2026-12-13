@@ -131,6 +131,28 @@ _GOOGLE_NEWS_URL = ("https://news.google.com/rss/search"
                      "?q={query}&hl=en-US&gl=US&ceid=US:en")
 
 
+def _parse_google_rss(content: bytes, query: str) -> list[Article]:
+    """Parse a Google News RSS response into normalized Articles.
+
+    Shared by the live (recency-window) and historical (after:/before:)
+    adapters so both get identical normalization — including the GMT-zone
+    date fix (bug #16) applied once, not twice.
+    """
+    root = ET.fromstring(content)
+    out: list[Article] = []
+    for item in root.iter("item"):
+        title = (item.findtext("title") or "").strip()
+        link = (item.findtext("link") or "").strip()
+        desc = _clean_html(item.findtext("description") or "")
+        pub = _parse_date((item.findtext("pubDate") or "").strip())
+        source = (item.findtext("{https://news.google.com/rss}source")
+                  or item.findtext("source") or "Google News")
+        if title:
+            out.append(Article(ticker=query, title=title, summary=desc,
+                               link=link, published=pub, source=source))
+    return out
+
+
 def fetch_google_news(query: str, timeout: int = 15,
                       recency_days: int | None = None) -> list[Article]:
     """Search-layer adapter (plan §2.3): Google News RSS search, free/no key.
@@ -149,21 +171,40 @@ def fetch_google_news(query: str, timeout: int = 15,
         resp = requests.get(_GOOGLE_NEWS_URL.format(query=requests.utils.quote(q)),
                             headers={"User-Agent": USER_AGENT}, timeout=timeout)
         resp.raise_for_status()
-        root = ET.fromstring(resp.content)
-        out: list[Article] = []
-        for item in root.iter("item"):
-            title = (item.findtext("title") or "").strip()
-            link = (item.findtext("link") or "").strip()
-            desc = _clean_html(item.findtext("description") or "")
-            pub = _parse_date((item.findtext("pubDate") or "").strip())
-            source = (item.findtext("{https://news.google.com/rss}source")
-                      or item.findtext("source") or "Google News")
-            if title:
-                out.append(Article(ticker=query, title=title, summary=desc,
-                                   link=link, published=pub, source=source))
-        return out
+        return _parse_google_rss(resp.content, query)
     except Exception as e:  # noqa: BLE001
         log.warning("Google News fetch failed for %r: %s", query, e)
+        return []
+
+
+def build_history_query(query: str, start: str, end: str) -> str:
+    """Date-qualified Google News search expression for a historical window.
+
+    ``after:``/``before:`` operators take YYYY-MM-DD. Verified working keyless
+    on 2026-12-10 (NEWS_BACKTEST_EVALUATION.md): a Jan-2024 window returned
+    real headlines with correct pubDates. The feed caps at ~100 items/query,
+    so busy months truncate — callers must report article volume next to any
+    hit-rate (sample bias, not a census).
+    """
+    return f"{query} after:{start} before:{end}"
+
+
+def fetch_google_news_history(query: str, start: str, end: str,
+                              timeout: int = 20) -> list[Article]:
+    """Historical Google News RSS adapter (Phase 3A news-leg backtest).
+
+    Fetches headlines published within [start, end] (ISO dates) for a search
+    expression. Unofficial feed: failures degrade to an empty list, and the
+    caller should cache + pace requests (the harness sleeps between windows).
+    """
+    q = build_history_query(query, start, end)
+    try:
+        resp = requests.get(_GOOGLE_NEWS_URL.format(query=requests.utils.quote(q)),
+                            headers={"User-Agent": USER_AGENT}, timeout=timeout)
+        resp.raise_for_status()
+        return _parse_google_rss(resp.content, q)
+    except Exception as e:  # noqa: BLE001
+        log.warning("Google News history fetch failed for %r: %s", q, e)
         return []
 
 

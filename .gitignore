@@ -3,3 +3,9 @@ __pycache__/
 *.pyc
 overrides.yaml
 .env
+.venv/
+venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+.DS_Store

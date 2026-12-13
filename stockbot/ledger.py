@@ -98,6 +98,22 @@ CREATE TABLE IF NOT EXISTS owner_notes (
     note_date TEXT,
     text TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS news_backtest (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    ts TEXT NOT NULL,
+    ticker TEXT NOT NULL,
+    book TEXT,
+    window TEXT NOT NULL,          -- YYYY-MM of the news window
+    as_of TEXT NOT NULL,           -- verdict date: last trading day in window
+    n_articles INTEGER DEFAULT 0,
+    provider TEXT,
+    model TEXT,
+    direction TEXT,
+    conviction REAL,
+    hallucination_flag INTEGER DEFAULT 0,
+    realized TEXT,                 -- long | short | flat | pending
+    hit INTEGER                    -- 1 | 0 | NULL (flat verdict / pending)
+);
 CREATE INDEX IF NOT EXISTS idx_signals_ticker ON signals(ticker, status);
 CREATE INDEX IF NOT EXISTS idx_signals_ts ON signals(ts);
 CREATE INDEX IF NOT EXISTS idx_model_runs_ticker ON model_runs(ticker, book);
@@ -476,6 +492,51 @@ class Ledger:
     def delete_note(self, note_id: int) -> None:
         with self._conn() as c:
             c.execute("DELETE FROM owner_notes WHERE id=?", (note_id,))
+
+    # ---------------- news-leg backtest (Phase 3A) ---------------- #
+
+    def record_news_backtest(self, *, ticker: str, book: str | None,
+                             window: str, as_of: str, n_articles: int,
+                             provider: str, model: str, direction: str,
+                             conviction: float,
+                             hallucination_flag: int = 0,
+                             realized: str = "pending",
+                             hit: int | None = None) -> int:
+        """One row per (ticker, window) verdict from the news-leg backtest
+        harness. The harness re-runs are idempotent per window: a repeated
+        (ticker, book, window) row simply appends a new measurement (ts
+        disambiguates); summarize() reads the latest per window."""
+        with self._conn() as c:
+            cur = c.execute(
+                """INSERT INTO news_backtest(ts, ticker, book, window, as_of,
+                   n_articles, provider, model, direction, conviction,
+                   hallucination_flag, realized, hit)
+                   VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                (_now(), ticker, book, window, as_of, n_articles, provider,
+                 model, direction, conviction, hallucination_flag, realized,
+                 hit))
+            return int(cur.lastrowid)
+
+    def news_backtest_latest(self, book: str | None = None,
+                             ticker: str | None = None) -> list[dict]:
+        """Latest measurement per (ticker, book, window) — the view the CLI
+        report and dashboard should trend."""
+        with self._conn() as c:
+            clauses, args = [], []
+            if book is not None:
+                clauses.append("book=?")
+                args.append(book)
+            if ticker is not None:
+                clauses.append("ticker=?")
+                args.append(ticker)
+            where = ("WHERE " + " AND ".join(clauses)) if clauses else ""
+            sql = f"""SELECT nb.* FROM news_backtest nb
+                     JOIN (SELECT MAX(id) mid FROM news_backtest
+                          {where}
+                          GROUP BY ticker, COALESCE(book,''), window) latest
+                     ON nb.id = latest.mid
+                     ORDER BY nb.ticker, nb.window"""
+            return [dict(r) for r in c.execute(sql, args)]
 
     # ---------------- dashboard read helpers ---------------- #
 

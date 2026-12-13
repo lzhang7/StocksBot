@@ -24,13 +24,13 @@ books:
       # Owner-curated; auto-derivation is deliberately not attempted (plan §2.3.4).
       - ticker: SPY
         themes: [broad]
-      # - ticker: XLE
-      #   themes: [energy]
-    # Optional: company names for the Google News search layer (plan §2.3.1 —
-    # query by name, not just symbol; ticker letters collide with common words).
-    # names:
-    #   SPY: ["S&P 500", "US stock market"]
-    #   XLE: ["Exxon Mobil", "Chevron", "oil & gas sector"]
+      - ticker: XLE
+        themes: [energy]
+    # Company names for the Google News search layer (plan §2.3.1 — query by
+    # name, not just symbol; ticker letters collide with common words).
+    names:
+      SPY: ["S&P 500", "US stock market"]
+      XLE: ["energy sector", "oil and gas", "crude oil"]
     fusion:
       long_threshold: 0.35         # buy when combined >= this AND p(up) >= min_ml_probability
       short_threshold: -0.35       # informational in v1 (long-only: bearish signals stay flat)
@@ -105,3 +105,9 @@ execution:
 backtest:
   days: 252
   history_period: 5y        # backtests pull more history than daily runs
+
+scheduler:
+  # `catchup` (the launchd entry point) only runs a full cycle when the last
+  # successful run is older than this — recovers runs missed while the Mac
+  # slept (NOTES idea #7). 20h < 24h so a missed day always catches up.
+  catchup_hours: 20

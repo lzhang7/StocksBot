@@ -7,6 +7,57 @@ shadow mode that simulates suggestions and tracks success/failure **before real
 money**. The LLM is *not* fine-tuned — learning applies to the traditional-ML /
 fusion layer only. Broker of record: **Fidelity**.
 
+## Phase 3A (2026-12-13) — news-leg backtest harness + scheduler resilience
+
+Owner go-ahead given 2026-12-13: proceed with the next phase, **no account
+signups** (Finnhub/GDELT stay deferred; the news-leg backtest uses only the
+keyless Google News RSS path).
+
+What Phase 3A added:
+
+- **News-leg backtest harness** (`stockbot/news_backtest.py` +
+  `run.py news-backtest`): the first honest measurement of the LLM news leg.
+  Monthly windows via Google News RSS `after:`/`before:` history queries;
+  the SAME `NewsAnalyst` prompt the live pipeline uses; outcomes labelled with
+  the live convention (`feedback.resolve_llm_verdicts`: verdict-date bar
+  included, ±0.5% band); hits scored against an always-long baseline.
+  Headlines are cached under `data/news_history/<TICKER>/<WINDOW>.json` so
+  re-runs never re-hit the feed; requests are paced (default 2 s apart).
+  Results land in a new additive ledger table `news_backtest`.
+  **First live measurement (2026-12-13, 12 months, SPY+XLE, local qwen4-35b):
+  45% hit-rate vs 45% always-long baseline (20 scored windows) — i.e. the news
+  leg shows NO measurable standalone edge over passive long at this sample size.
+  This is exactly the kind of number the harness exists to produce honestly;
+  the corpus keeps accumulating via shadow mode.**
+- **Historical news adapter** (`data_news.fetch_google_news_history` +
+  `build_history_query`): shares one RSS parser with the live adapter
+  (`_parse_google_rss`) so normalization/GMT-date handling can't diverge.
+- **Scheduler resilience** (NOTES idea #7, now closed): `run.py catchup`
+  runs the full cycle only when the last successful run is older than
+  `scheduler.catchup_hours` (default 20); the launchd plist now invokes
+  `catchup` with `RunAtLoad`, so runs missed while the Mac slept are recovered
+  at next login/wake instead of being silently skipped. Verified live:
+  today's 13:30 fire produced run #15, and the installer's RunAtLoad trigger
+  correctly printed "catchup: skipping — last successful run 0.4h ago".
+- **Universe expansion**: XLE (energy theme) added to the `core` book, with
+  owner-curated `names:` search queries for SPY and XLE (plan §2.3.1). The
+  theme rollup now has ≥2 themes to aggregate; live run confirms XLE trains,
+  fetches news, and gates like SPY.
+- **Two-book isolation smoke test** (`test_two_book_pipeline_isolation`): a
+  63d `months` book alongside the 21d `core` book through the REAL Pipeline —
+  asserts distinct horizons, per-book model paths, per-book learned state and
+  equity curves. The per-book isolation guarantees (NOTES #22/#36) now have a
+  regression test at the pipeline level, not just the ledger level.
+- **Hygiene**: `.gitignore` hardened (.venv/, .pytest_cache/, .ruff_cache/,
+  egg-info, .DS_Store); missing `: OK` prints added to the last two learning
+  tests (the 15-vs-17 print mystery from the 2026-12-12 review — cosmetic,
+  both tests were always executing); orphaned pre-v2 flat model files under
+  `data/models/` deleted (the per-book `data/models/core/` files remain).
+
+Tests: 17 → 24 learning (all passing) + 7 web. Live-verified: `run`,
+`e2e` (5/5), `report`, `news-backtest` (12-month SPY+XLE), `catchup` skip
+path, launchd fire.
+
 ## Pivot to stockbot (2026-12-09/10) — Phase 1 complete
 
 Owner decisions (PIVOT_PLAN.md §0): rename to stockbot; v1 long-only equities;

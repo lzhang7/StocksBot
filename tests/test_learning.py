@@ -345,6 +345,7 @@ def test_hidden_book_scope():
     led.hide("SPY")                                   # CLI path: book NULL
     assert led.hidden_tickers(book="other") == {"SPY"}  # global hides everywhere
     assert led.hidden_tickers(book="core") == {"SPY"}
+    print("test_hidden_book_scope: OK")
 
 
 def test_model_horizon_stamp():
@@ -368,6 +369,7 @@ def test_model_horizon_stamp():
     bundle = train_ticker_model(df, book.cfg, "TEST", horizon=21)
     assert bundle is not None, "synthetic frame should train"
     assert bundle.horizon_days == 21
+    print("test_model_horizon_stamp: OK")
 
 
 def test_brief_filters_hidden_tickers():
@@ -399,6 +401,225 @@ def test_brief_filters_hidden_tickers():
     print("test_brief_filters_hidden_tickers: OK")
 
 
+# ---------------- Phase 3A: news-leg backtest harness ----------------
+
+def test_month_windows_boundaries():
+    """Window enumeration must handle year boundaries and leap years."""
+    from stockbot.news_backtest import month_windows
+    w = month_windows(4, today=__import__("datetime").date(2024, 3, 15))
+    assert [x[0] for x in w] == ["2023-12", "2024-01", "2024-02", "2024-03"]
+    # Leap-year February ends on the 29th.
+    assert w[2][1] == __import__("datetime").date(2024, 2, 1)
+    assert w[2][2] == __import__("datetime").date(2024, 2, 29)
+    # The current month is included and partial.
+    assert w[3][2] == __import__("datetime").date(2024, 3, 31)
+    print("test_month_windows_boundaries: OK")
+
+
+def test_news_backtest_history_query():
+    from stockbot.data_news import build_history_query
+    q = build_history_query("energy sector", "2024-01-01", "2024-01-31")
+    assert q == "energy sector after:2024-01-01 before:2024-01-31"
+    print("test_news_backtest_history_query: OK")
+
+
+def test_news_backtest_label_convention():
+    """label_realized must match feedback.resolve_llm_verdicts conventions:
+    verdict-date bar included, ±0.5% dead band, pending when horizon elapses
+    beyond the history."""
+    import numpy as np
+    import pandas as pd
+    from stockbot.news_backtest import label_realized
+    n = 100
+    # Deterministic up-drift: the realized label must not depend on an RNG seed.
+    close = 100.0 * np.exp(0.002 * np.arange(n))
+    df = pd.DataFrame({"Close": close},
+                      index=pd.bdate_range("2024-01-01", periods=n))
+    # Early window: horizon elapsed, strong drift up -> long.
+    assert label_realized(df, "2024-02-01", 21) == "long"
+    # Late window: horizon not elapsed within history -> pending.
+    assert label_realized(df, str(df.index[-3].date()), 21) == "pending"
+    print("test_news_backtest_label_convention: OK")
+
+
+def test_news_backtest_hit_scoring():
+    from stockbot.news_backtest import _hit
+    assert _hit("buy", "long") == 1
+    assert _hit("buy", "short") == 0
+    assert _hit("buy", "flat") == 0        # predicted move did not happen
+    assert _hit("flat", "long") is None    # flat verdicts are unscored
+    assert _hit("buy", "pending") is None
+    print("test_news_backtest_hit_scoring: OK")
+
+
+def test_news_backtest_harness_e2e():
+    """Full harness run with stubbed transport: windows enumerated, verdicts
+    recorded to the ledger, hits scored, cache prevents re-fetching."""
+    import tempfile
+    from datetime import date
+    import numpy as np
+    import pandas as pd
+    from stockbot.config import Config
+    from stockbot.data_news import Article
+    from stockbot.news_analyst import NewsVerdict
+    from stockbot.news_backtest import run_news_backtest
+    from stockbot.pipeline import Pipeline
+
+    tmp = tempfile.mkdtemp()
+    cfg = Config(raw={
+        "books": {"core": {"instrument": "equity-long",
+                            "ml": {"horizon_days": 21},
+                            "universe": ["TEST"],
+                            "fusion": {"long_threshold": 0.35},
+                            "risk": {"starting_equity": 100000.0}}},
+        "data_dir": tmp, "db_path": f"{tmp}/ledger.db",
+        "llm": {"fallback_heuristic": True},
+    }, root=__import__("pathlib").Path(tmp))
+    cfg.raw.setdefault("news", {})
+    pipe = Pipeline(cfg)
+
+    # Synthetic price history ending today, drifting up.
+    today = date.today()
+    n = 500
+    rng = np.random.default_rng(3)
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0008, 0.01, n)))
+    df = pd.DataFrame({
+        "Open": close, "High": close * 1.01, "Low": close * 0.99,
+        "Close": close, "Volume": rng.integers(1e5, 1e6, n).astype(float),
+    }, index=pd.bdate_range(end=today, periods=n))
+    pipe.market.fetch_history = lambda t, period="2y", interval="1d": df
+
+    class StubAnalyst:
+        def analyze(self, ticker, articles, spot, horizon_days, actions=("buy",)):
+            return NewsVerdict(ticker=ticker, direction="buy", conviction=0.8,
+                               sentiment_score=0.5, provider="stub")
+    pipe.analyst = StubAnalyst()
+
+    fetches = {"n": 0}
+
+    def fake_fetch(query, start, end):
+        fetches["n"] += 1
+        # One article per window, dated inside it.
+        d = __import__("datetime").date.fromisoformat(start)
+        return [Article(ticker=query, title=f"head {start}",
+                        published=d.isoformat(), link="http://x/1")]
+
+    outcomes = run_news_backtest(pipe, months=6, sleep_s=0.0,
+                                 fetch_fn=fake_fetch)
+    assert len(outcomes) == 6, f"expected 6 windows, got {len(outcomes)}"
+    assert fetches["n"] == 6
+    # Mechanics check: every scored row carries a valid hit label, and the
+    # most recent window's horizon has not elapsed -> pending.
+    scored = [o for o in outcomes if o.hit is not None]
+    assert scored, "expected at least one scored window"
+    assert all(o.hit in (0, 1) for o in scored)
+    assert any(o.realized == "pending" for o in outcomes)
+    # On this deterministic up-drift series, elapsed 'buy' verdicts mostly hit.
+    assert sum(o.hit for o in scored) >= len(scored) // 2
+    # Ledger recorded one row per window.
+    rows = pipe.ledger.news_backtest_latest()
+    assert len(rows) == 6
+    assert {r["window"] for r in rows} == {o.window for o in outcomes}
+
+    # Second run: everything comes from cache — no refetches.
+    outcomes2 = run_news_backtest(pipe, months=6, sleep_s=0.0,
+                                  fetch_fn=fake_fetch)
+    assert fetches["n"] == 6, "cache should prevent re-fetching"
+    assert [o.window for o in outcomes2] == [o.window for o in outcomes]
+    print("test_news_backtest_harness_e2e: OK")
+
+
+def test_two_book_pipeline_isolation():
+    """Phase 3A smoke: a months-scale (63d) book alongside the 21d core book
+    must not share horizons, fusion state, defence thresholds, or model
+    files — the per-book isolation the whole v2 schema exists for, exercised
+    through the REAL Pipeline (offline: stubbed transport + heuristic LLM)."""
+    import tempfile
+    from datetime import date
+    import numpy as np
+    import pandas as pd
+    from stockbot.config import Config
+    from stockbot.news_backtest import month_windows  # noqa: F401 (import check)
+    from stockbot.pipeline import Pipeline
+
+    tmp = tempfile.mkdtemp()
+    cfg = Config(raw={
+        "books": {
+            "core": {"instrument": "equity-long",
+                     "ml": {"horizon_days": 21},
+                     "universe": ["TEST"],
+                     "fusion": {"long_threshold": 0.35},
+                     "risk": {"starting_equity": 100000.0,
+                              "hitrate_window": 40, "hitrate_floor": 0.52}},
+            "months": {"instrument": "equity-long",
+                       "ml": {"horizon_days": 63},
+                       "universe": ["TEST"],
+                       "fusion": {"long_threshold": 0.30},
+                       "risk": {"starting_equity": 50000.0,
+                                "hitrate_window": 40, "hitrate_floor": 0.52}},
+        },
+        "data_dir": tmp, "db_path": f"{tmp}/ledger.db",
+        "llm": {"fallback_heuristic": True, "base_url": ""},
+        "market": {"history_period": "2y"},
+    }, root=__import__("pathlib").Path(tmp))
+    pipe = Pipeline(cfg)
+
+    # Two books, distinct horizons, same ticker.
+    assert set(pipe.books) == {"core", "months"}
+    assert pipe.books["core"].horizon_days == 21
+    assert pipe.books["months"].horizon_days == 63
+    # Model files are per-book keyed.
+    assert (pipe._model_path("core", "TEST")
+            != pipe._model_path("months", "TEST"))
+
+    # Synthetic history; stub transport so the run is offline.
+    today = date.today()
+    n = 500
+    rng = np.random.default_rng(5)
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.012, n)))
+    df = pd.DataFrame({
+        "Open": close, "High": close * 1.01, "Low": close * 0.99,
+        "Close": close, "Volume": rng.integers(1e5, 1e6, n).astype(float),
+    }, index=pd.bdate_range(end=today, periods=n))
+    pipe.market.fetch_history = lambda t, period="2y", interval="1d": df
+    # Offline determinism: no news network calls during the test.
+    import stockbot.pipeline as _pl
+    _orig_fetch_news = _pl.fetch_news
+    _pl.fetch_news = lambda *a, **k: []
+    try:
+        report = pipe.run()
+    finally:
+        _pl.fetch_news = _orig_fetch_news
+    # Both books produced rows for TEST.
+    books_seen = {r.get("book") for r in report.rows if r.get("status") == "ok"}
+    assert books_seen == {"core", "months"}
+    # Per-book learned state is stored under distinct keys.
+    assert pipe.ledger.get_state("core:long_threshold", None) is not None
+    assert pipe.ledger.get_state("months:long_threshold", None) is not None
+    # Equity curves are recorded per book.
+    assert len(pipe.ledger.equity_curve(book="core")) >= 1
+    assert len(pipe.ledger.equity_curve(book="months")) >= 1
+    print("test_two_book_pipeline_isolation: OK")
+
+
+def test_news_backtest_filter_keeps_unknown_dates():
+    """_filter_window keeps unknown-date articles (never silently deletes a
+    headline for a missing date) but drops clearly-out-of-window ones."""
+    from datetime import date
+    from stockbot.data_news import Article
+    from stockbot.news_backtest import _filter_window
+    arts = [
+        Article(ticker="q", title="in", published="2024-01-15T00:00:00+00:00"),
+        Article(ticker="q", title="before", published="2023-12-20T00:00:00+00:00"),
+        Article(ticker="q", title="after", published="2024-03-01T00:00:00+00:00"),
+        Article(ticker="q", title="unknown", published="not-a-date"),
+    ]
+    kept = _filter_window(arts, date(2024, 1, 1), date(2024, 1, 31))
+    titles = {a.title for a in kept}
+    assert titles == {"in", "unknown"}
+    print("test_news_backtest_filter_keeps_unknown_dates: OK")
+
+
 if __name__ == "__main__":
     logging.disable(logging.WARNING)
     test_weights_learn_once()
@@ -418,4 +639,11 @@ if __name__ == "__main__":
     test_brief_filters_hidden_tickers()
     test_hidden_book_scope()
     test_model_horizon_stamp()
+    test_month_windows_boundaries()
+    test_news_backtest_history_query()
+    test_news_backtest_label_convention()
+    test_news_backtest_hit_scoring()
+    test_news_backtest_harness_e2e()
+    test_news_backtest_filter_keeps_unknown_dates()
+    test_two_book_pipeline_isolation()
     print("all tests passed")

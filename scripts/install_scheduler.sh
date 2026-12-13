@@ -44,9 +44,10 @@ cat > "$PLIST" <<PLIST_EOF
   <array>
     <string>${PYTHON}</string>
     <string>${PROJ_DIR}/run.py</string>
-    <string>run</string>
+    <string>catchup</string>
   </array>
   <key>WorkingDirectory</key> <string>${PROJ_DIR}</string>
+  <key>RunAtLoad</key> <true/>
   <key>StartCalendarInterval</key>
   <dict>
     <key>Hour</key>   <integer>${HOUR}</integer>
@@ -62,5 +63,7 @@ launchctl unload "$PLIST" 2>/dev/null || true
 launchctl load "$PLIST"
 echo "Installed ${LABEL}: runs daily at ${TIME_STR} (python3 = ${PYTHON})."
 echo "Log: ${PROJ_DIR}/data/scheduler.log"
-echo "Note: launchd only fires while the Mac is awake; use pmset/energy"
-echo "saver settings if the machine sleeps at that hour."
+echo "Resilience: the job runs 'catchup', which only executes a full cycle"
+echo "when the last successful run is older than scheduler.catchup_hours"
+echo "(default 20h). RunAtLoad recovers runs missed while the Mac slept."
+echo "Verify after the first scheduled fire: launchctl print gui/\$(id -u)/${LABEL}"
