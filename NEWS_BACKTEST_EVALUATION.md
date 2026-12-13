@@ -1,10 +1,14 @@
 # News-Leg Backtest — Source Evaluation (Phase 2)
 
-*Evaluated 2026-12-10. Status: **awaiting owner go-ahead** before any adapter
-is built or any account is registered. The plan's standing position (PIVOT_PLAN
-§2.2.3) is that historical news synthesis "cannot be honestly backtested" —
-this evaluation tests whether free sources have changed that, empirically where
-possible.*
+> **⚠ On hold 2026-12-13 (owner): news-leg backtest is paused pending a provider
+> decision.** The RSS harness below is a sanity check, not ground truth; do not
+> trust its numbers until an adequate source is chosen.
+
+*Evaluated 2026-12-10. Status (2026-12-13): the keyless Google News RSS adapter
++ harness were built and live-run, but the work is now **on hold pending a
+provider decision** — the plan's standing position (PIVOT_PLAN §2.2.3) is that
+historical news synthesis "cannot be honestly backtested"; this evaluation
+tests whether free sources have changed that, empirically where possible.*
 
 ## Findings
 

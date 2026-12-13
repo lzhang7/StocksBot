@@ -9,6 +9,10 @@ fusion layer only. Broker of record: **Fidelity**.
 
 ## Phase 3A (2026-12-13) — news-leg backtest harness + scheduler resilience
 
+**⚠ On hold 2026-12-13 (owner): the news-leg backtest is paused pending a
+provider decision — do not trust its numbers or wire it into views until an
+adequate source is chosen.**
+
 Owner go-ahead given 2026-12-13: proceed with the next phase, **no account
 signups** (Finnhub/GDELT stay deferred; the news-leg backtest uses only the
 keyless Google News RSS path).
@@ -348,8 +352,9 @@ truth. Old flat model files under `data/models/*.joblib` are likewise orphaned
 
 ## Known limitations (accepted for now)
 
-- **Backtest covers the ML leg only.** Historical news retrieval is unreliable;
-  the news leg is validated only through shadow mode over time.
+- **Backtest covers the ML leg only.** The news leg has a historical harness
+  (Phase 3A) but it is on hold pending a provider decision; until then the news
+  leg is validated only through shadow mode over time.
 - **Shadow option pricing** uses realized vol as an IV proxy and European
   exercise; real chains (bid/ask, skew, assignment) will differ.
 - **Position resolution** only settles at expiry (early-close-on-reversal is

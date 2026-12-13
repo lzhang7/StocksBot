@@ -620,6 +620,79 @@ def test_news_backtest_filter_keeps_unknown_dates():
     print("test_news_backtest_filter_keeps_unknown_dates: OK")
 
 
+def test_news_backtest_filter_window_boundary():
+    """Regression: the window filter must not keep headlines published on the
+    first day of the NEXT month (the old last+1day upper bound leaked them
+    into the verdict input)."""
+    from datetime import date
+    from stockbot.data_news import Article
+    from stockbot.news_backtest import _filter_window
+    arts = [
+        Article(ticker="q", title="last-day",
+                published="2024-01-31T00:00:00+00:00"),
+        Article(ticker="q", title="first-day-next-month",
+                published="2024-02-01T00:00:00+00:00"),
+    ]
+    kept = _filter_window(arts, date(2024, 1, 1), date(2024, 1, 31))
+    titles = {a.title for a in kept}
+    assert titles == {"last-day"}, titles
+    print("test_news_backtest_filter_window_boundary: OK")
+
+
+def test_news_backtest_sleep_s_threaded():
+    """Regression: the --sleep pacing must actually reach sleep_fn (the old
+    harness hardcoded 2.0s and silently ignored the sleep_s argument)."""
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    import pandas as pd
+    from stockbot.config import Config
+    from stockbot.data_news import Article
+    from stockbot.news_analyst import NewsVerdict
+    from stockbot.news_backtest import run_news_backtest
+    from stockbot.pipeline import Pipeline
+
+    tmp = tempfile.mkdtemp()
+    cfg = Config(raw={
+        "books": {"core": {"instrument": "equity-long",
+                           "ml": {"horizon_days": 21},
+                           "universe": ["TEST"]}},
+        "data_dir": tmp, "db_path": f"{tmp}/ledger.db",
+        "llm": {"fallback_heuristic": True},
+    }, root=Path(tmp))
+    pipe = Pipeline(cfg)
+    today = __import__("datetime").date.today()
+    n = 500
+    rng = np.random.default_rng(11)
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.01, n)))
+    df = pd.DataFrame({
+        "Open": close, "High": close * 1.01, "Low": close * 0.99,
+        "Close": close, "Volume": rng.integers(1e5, 1e6, n).astype(float),
+    }, index=pd.bdate_range(end=today, periods=n))
+    pipe.market.fetch_history = lambda t, period="2y", interval="1d": df
+
+    class StubAnalyst:
+        def analyze(self, ticker, articles, spot, horizon_days,
+                    actions=("buy",)):
+            return NewsVerdict(ticker=ticker, direction="buy", conviction=0.8,
+                               sentiment_score=0.5, provider="stub")
+    pipe.analyst = StubAnalyst()
+
+    def fake_fetch(query, start, end):
+        return [Article(ticker=query, title="head",
+                        published=start, link="http://x/1")]
+
+    calls = []
+    def spy_sleep(seconds):
+        calls.append(seconds)
+
+    run_news_backtest(pipe, months=2, sleep_s=0.25, fetch_fn=fake_fetch,
+                      sleep_fn=spy_sleep)
+    assert calls, "sleep_fn was never called"
+    assert all(s == 0.25 for s in calls), calls
+    print("test_news_backtest_sleep_s_threaded: OK")
+
+
 if __name__ == "__main__":
     logging.disable(logging.WARNING)
     test_weights_learn_once()
@@ -645,5 +718,7 @@ if __name__ == "__main__":
     test_news_backtest_hit_scoring()
     test_news_backtest_harness_e2e()
     test_news_backtest_filter_keeps_unknown_dates()
+    test_news_backtest_filter_window_boundary()
+    test_news_backtest_sleep_s_threaded()
     test_two_book_pipeline_isolation()
     print("all tests passed")

@@ -95,7 +95,7 @@ def label_realized(df: pd.DataFrame, as_of: str, horizon: int) -> str:
     if len(after) < horizon + 1:
         return "pending"
     start_px = float(after["Close"].iloc[0])
-    end_px = float(after["Close"].iloc[min(horizon, len(after) - 1)])
+    end_px = float(after["Close"].iloc[horizon])
     change = (end_px / start_px - 1.0) if start_px else 0.0
     if change > 0.005:
         return "long"
@@ -147,10 +147,6 @@ class NewsHistoryCache:
         tmp.replace(p)
 
 
-def _safe_ticker(ticker: str) -> str:
-    return ticker.replace("/", "_").replace("^", "_")
-
-
 def run_news_backtest(pipe, tickers: list[str] | None = None,
                       months: int = 12, sleep_s: float = 2.0,
                       refresh: bool = False,
@@ -192,7 +188,7 @@ def run_news_backtest(pipe, tickers: list[str] | None = None,
                 articles = _window_articles(
                     cache, ticker, label, first, last, fetch,
                     refresh=refresh, pipe=pipe, book=book,
-                    ticker_q=ticker, sleep_fn=sleep_fn)
+                    ticker_q=ticker, sleep_fn=sleep_fn, sleep_s=sleep_s)
                 spot = float(df.loc[idx == as_of, "Close"].iloc[0])
                 verdict = pipe.analyst.analyze(
                     ticker, articles, spot, book.horizon_days, actions=vocab)
@@ -219,7 +215,8 @@ def run_news_backtest(pipe, tickers: list[str] | None = None,
 
 def _window_articles(cache: NewsHistoryCache, ticker: str, window: str,
                      first: date, last: date, fetch, *, refresh: bool,
-                     pipe, book, ticker_q: str, sleep_fn) -> list[Article]:
+                     pipe, book, ticker_q: str, sleep_fn,
+                     sleep_s: float) -> list[Article]:
     """Cache-first fetch of one window's headlines, then a LOCAL date filter
     (data-layer guarantee: the recency/window contract is enforced on parsed
     dates here, never left to the feed or the LLM)."""
@@ -230,18 +227,18 @@ def _window_articles(cache: NewsHistoryCache, ticker: str, window: str,
     query = pipe._google_query(book, ticker_q)
     arts = fetch(query, first.isoformat(), last.isoformat())
     cache.put(ticker, window, arts)
-    sleep_fn(2.0)  # polite pacing of the unofficial feed (every real fetch)
+    sleep_fn(sleep_s)  # polite pacing of the unofficial feed (every real fetch)
     return _filter_window(arts, first, last)
 
 
 def _filter_window(articles: list[Article], first: date, last: date
                    ) -> list[Article]:
-    """Keep articles whose parsed pubDate falls in [first, last+1d]; unknown
+    """Keep articles whose parsed pubDate falls in [first, last]; unknown
     dates are KEPT (same philosophy as ``apply_recency_window``: a missing
     date must never silently delete a headline — they sort last)."""
     from .data_news import _parse_any_date
     lo = first.isoformat()
-    hi = (last + timedelta(days=1)).isoformat()
+    hi = last.isoformat()
     out = []
     for a in articles:
         dt = _parse_any_date(a.published)

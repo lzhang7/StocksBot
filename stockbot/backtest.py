@@ -1,6 +1,8 @@
-"""Historical backtest harness for the ML leg (news is not backtested —
-historical news retrieval is unreliable; the search layer accumulates that
-corpus in shadow mode instead).
+"""Historical backtest harness for the ML leg.
+
+The news leg is tracked separately (see ``stockbot/news_backtest.py`` — its
+own harness; on hold pending a provider decision, see
+NEWS_BACKTEST_EVALUATION.md).
 
 v2: books. The backtest simulates the book's instrument (equity-long in v1)
 and — critically — uses the SAME gate function as the live pipeline
@@ -57,7 +59,8 @@ def backtest_ticker(df: pd.DataFrame, book: Book, ticker: str,
     """Walk-forward backtest of one ticker for one book's strategy.
 
     Entry gate: ``fusion.gate`` — the exact function the live pipeline uses
-    (LLM leg neutral: no historical news). Sizing: the book's instrument
+    (LLM leg neutral — the news leg is validated separately). Sizing: the
+    book's instrument
     (EquityLong dollar-risk budget). Exits: target hit / deadline / stop —
     the same rules the live resolver applies.
     """
@@ -143,7 +146,8 @@ def backtest_ticker(df: pd.DataFrame, book: Book, ticker: str,
 
         # --- entry gate: the SHARED live gate function ---
         # combined is computed exactly as fusion.fuse does with the book's
-        # weights and a neutral (0.0) LLM leg — no historical news exists.
+        # weights and a neutral (0.0) LLM leg (news leg is validated
+        # separately — see stockbot/news_backtest.py).
         if position is None:
             combined = (w_ml * (2.0 * p - 1.0) + w_llm * 0.0) / total_w
             action, _reasons = gate(

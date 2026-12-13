@@ -519,8 +519,8 @@ class Ledger:
 
     def news_backtest_latest(self, book: str | None = None,
                              ticker: str | None = None) -> list[dict]:
-        """Latest measurement per (ticker, book, window) — the view the CLI
-        report and dashboard should trend."""
+        """Latest measurement per (ticker, book, window). Available for
+        future report/dashboard use; not yet wired into any view."""
         with self._conn() as c:
             clauses, args = [], []
             if book is not None:

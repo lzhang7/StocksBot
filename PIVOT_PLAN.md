@@ -159,10 +159,12 @@ A repeatable end-to-end exercise — `stockbot e2e-check` (or `backtest --e2e`):
    3–6 months) with the 21d horizon; report AUC/Brier/hit-rate.
 3. **News synthesis**: exercise the search layer (§2.3) live for SPY — query planning,
    fetch, date-filter, LLM verdict with cited URLs — and record the verdict.
-   **Historical news synthesis cannot be honestly backtested** (free historical search
-   archives are unreliable/unavailable); the search layer starts accumulating a
-   queried-articles + verdicts + realized-outcomes corpus from day one, which is the
-   only honest way to measure the news leg over time.
+   A historical news harness exists (`run.py news-backtest`, Phase 3A) but is
+   **on hold pending a provider decision** — the Google News RSS path is unverified
+   for the job (~100 items/query cap, headlines only, no point-in-time guarantee).
+   The search layer still accumulates a queried-articles + verdicts +
+   realized-outcomes corpus from day one, which remains the primary way to measure
+   the news leg over time.
 4. **Ledger/report**: confirm the run writes signals, verdicts, equity curve, and the
    daily brief correctly.
 
@@ -372,7 +374,8 @@ and GDELT remain deferred.
 1. Target-price quantile framing — **resolved: yes** (75th percentile default,
    configurable).
 2. News-leg validation — **resolved: owner vision §2.3** (LLM web search, 7d/28d
-   recency, constituent-aware queries, causal-chain verdicts). Historical news still
-   cannot be backtested; the search layer accumulates the corpus instead.
+   recency, constituent-aware queries, causal-chain verdicts). A historical
+   harness was built (Phase 3A) but is on hold pending a provider decision; the
+   search layer still accumulates the corpus instead.
 3. Disposition feedback — **resolved: replaced by Hide + organization** (§3.2);
    buy/sell actions happen outside the dashboard.

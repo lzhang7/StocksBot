@@ -210,8 +210,8 @@ def cmd_backtest(args):
         if r.exits:
             print(f"{'':<16} exits: " + ", ".join(f"{k}={v}" for k, v in r.exits.items()))
     total = sum(r.total_pnl for r in results)
-    print(f"total backtest P&L: ${total:,.2f} (ML leg only; news not backtested — "
-          f"the search layer accumulates that corpus in shadow mode)")
+    print(f"total backtest P&L: ${total:,.2f} (ML leg only — the news leg has its "
+          f"own harness: run.py news-backtest)")
 
 
 def cmd_state(args):
