@@ -693,6 +693,87 @@ def test_news_backtest_sleep_s_threaded():
     print("test_news_backtest_sleep_s_threaded: OK")
 
 
+def test_news_backtest_empty_fetch_not_cached():
+    """Corner-case fix (2026-12-13 audit): empty fetch results must NEVER be
+    cached — the adapter degrades every failure (network, rate limit, feed
+    change) to [], and caching an empty list would poison that window's cache
+    file forever. The next run must re-attempt the fetch."""
+    import tempfile
+    from pathlib import Path
+    import numpy as np
+    import pandas as pd
+    from stockbot.config import Config
+    from stockbot.news_backtest import run_news_backtest
+    from stockbot.pipeline import Pipeline
+
+    tmp = tempfile.mkdtemp()
+    cfg = Config(raw={
+        "books": {"core": {"instrument": "equity-long",
+                           "ml": {"horizon_days": 21},
+                           "universe": ["TEST"]}},
+        "data_dir": tmp, "db_path": f"{tmp}/ledger.db",
+        "llm": {"fallback_heuristic": True},
+    }, root=Path(tmp))
+    pipe = Pipeline(cfg)
+    today = __import__("datetime").date.today()
+    n = 500
+    rng = np.random.default_rng(7)
+    close = 100.0 * np.exp(np.cumsum(rng.normal(0.0005, 0.01, n)))
+    df = pd.DataFrame({
+        "Open": close, "High": close * 1.01, "Low": close * 0.99,
+        "Close": close, "Volume": rng.integers(1e5, 1e6).astype(float),
+    }, index=pd.bdate_range(end=today, periods=n))
+    pipe.market.fetch_history = lambda t, period="2y", interval="1d": df
+
+    fetches = []
+    def empty_fetch(query, start, end):
+        fetches.append((start, end))
+        return []
+
+    outcomes = run_news_backtest(pipe, months=2, sleep_s=0.0,
+                                 fetch_fn=empty_fetch, sleep_fn=lambda s: None)
+    # Every window was attempted...
+    assert len(fetches) == 2, fetches
+    # ...but nothing was cached: no window files exist under the cache dir.
+    cache_dir = Path(tmp) / "news_history" / "TEST"
+    assert not cache_dir.exists() or not list(cache_dir.glob("*.json")), \
+        "empty fetch results must not be cached"
+    # Windows still ran (0 articles -> flat verdicts, unscored).
+    assert len(outcomes) == 2
+    assert all(o.n_articles == 0 for o in outcomes)
+    print("test_news_backtest_empty_fetch_not_cached: OK")
+
+
+def test_news_backtest_direction_mix_and_structural_identity():
+    """Audit finding #1, pinned: summarize() reports the direction mix, and a
+    single-direction verdict stream makes hit-rate IDENTICAL to the always-long
+    baseline BY CONSTRUCTION (the first live run was 24/24 'buy', so its
+    45%-vs-45% equality carried no information)."""
+    from stockbot.news_backtest import WindowOutcome, summarize
+
+    def wo(direction, realized, hit):
+        return WindowOutcome(ticker="TEST", book="core", window="2026-01",
+                            as_of="2026-01-30", n_articles=10, provider="p",
+                            model="m", direction=direction, conviction=0.5,
+                            hallucination_flag=0, realized=realized, hit=hit)
+
+    # Single-direction stream: hit-rate must equal the baseline exactly.
+    # (direction_mix counts DIRECTIONAL verdicts — sign_of != 0 — including
+    # pending-outcome windows, so all four 'buy' rows are counted.)
+    s = summarize([wo("buy", "long", 1), wo("buy", "short", 0),
+                   wo("buy", "flat", 0), wo("buy", "pending", None)])
+    assert s["direction_mix"] == {"buy": 4}
+    assert s["hit_rate"] == s["always_long_baseline"]
+    assert s["scored"] == 3 and s["pending"] == 1
+
+    # Mixed stream: the mix is reported; the identity no longer holds.
+    s2 = summarize([wo("buy", "long", 1), wo("sell", "short", 1),
+                    wo("buy", "short", 0)])
+    assert s2["direction_mix"] == {"buy": 2, "sell": 1}
+    assert s2["hit_rate"] == 2 / 3 and s2["always_long_baseline"] == 1 / 3
+    print("test_news_backtest_direction_mix_and_structural_identity: OK")
+
+
 if __name__ == "__main__":
     logging.disable(logging.WARNING)
     test_weights_learn_once()
@@ -720,5 +801,7 @@ if __name__ == "__main__":
     test_news_backtest_filter_keeps_unknown_dates()
     test_news_backtest_filter_window_boundary()
     test_news_backtest_sleep_s_threaded()
+    test_news_backtest_empty_fetch_not_cached()
+    test_news_backtest_direction_mix_and_structural_identity()
     test_two_book_pipeline_isolation()
     print("all tests passed")

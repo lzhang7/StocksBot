@@ -137,6 +137,12 @@ def _parse_google_rss(content: bytes, query: str) -> list[Article]:
     Shared by the live (recency-window) and historical (after:/before:)
     adapters so both get identical normalization — including the GMT-zone
     date fix (bug #16) applied once, not twice.
+
+    Convention (cosmetic, by design): every Article's ``ticker`` field holds
+    the search QUERY, not a symbol — it is an attribution tag, and the query
+    may be a multi-name/theme expression. Callers that need the real symbol
+    keep it separately (the news-backtest harness passes the ticker to the
+    analyst as its own argument).
     """
     root = ET.fromstring(content)
     out: list[Article] = []

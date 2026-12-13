@@ -181,11 +181,14 @@ manually) is the recommended path. See `NOTES.md`.
 - The ML backtest (`run.py backtest`) covers the ML leg only. The news leg has
   a historical harness too (`run.py news-backtest`, keyless Google News RSS
   `after:`/`before:` windows) — but it is **on hold pending a provider decision**:
-  **sanity check, not ground truth** (~100 items/query cap biases busy months,
-  RSS carries headlines only, no point-in-time guarantee). The shadow-mode
+  **sanity check, not ground truth** (~100 items/query cap truncates every
+  month, RSS carries headlines only, no point-in-time guarantee). The shadow-mode
   ledger corpus remains the primary validation channel. First measurement
-  (2026-12-13): 45% hit-rate vs 45% always-long baseline — no standalone
-  news-leg edge yet at this sample size.
+  (2026-12-13): 45% hit-rate vs 45% always-long baseline — but note that
+  equality was **structural**: all 24 windows got a `buy` verdict, and any
+  single-direction verdict stream makes hit-rate ≡ the always-long baseline by
+  construction. The CLI prints a direction-mix line and warns on such streams;
+  a hit-rate is only informative once flat/short verdicts appear.
 - The Google News RSS adapter is unofficial and can change or rate-limit;
   adapters are pluggable and fail soft to the other sources.
 - Nothing here is financial advice. Size positions so a total loss is

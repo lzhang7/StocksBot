@@ -20,14 +20,29 @@ Method (mirrors the live conventions exactly):
     and reported separately.
 
 Honest caveats (NEWS_BACKTEST_EVALUATION.md — read before trusting numbers):
-  * Google News RSS caps at ~100 items/query, so busy months truncate: the
-    corpus is a sample biased toward high-volume news, not a census.
+  * Google News RSS caps at ~100 items/query. Empirically EVERY month of the
+    first 12-month run returned exactly 100 items (2026-12-13 audit), so the
+    cap truncates all months, not just busy ones: the corpus is a sample
+    biased toward high-volume news, not a census.
   * Headlines only (RSS carries no full text), so the backtest corpus is
     strictly less information than the live path (which also sees yfinance
     summaries). Keep comparisons conservative.
   * No point-in-time guarantee from the provider. The shadow-mode ledger
     corpus remains the PRIMARY validation channel; this harness is a
     historical sanity check, not ground truth.
+  * If the verdict stream is single-direction (e.g. every window says 'buy',
+    as in the first run), the hit-rate is IDENTICAL to the always-long
+    baseline by construction — the comparison carries no information until
+    the analyst emits flat/short verdicts. Check the CLI's 'direction mix'
+    line before interpreting any hit-rate.
+  * Corner case: an empty fetch result is indistinguishable from a feed
+    failure (the adapter degrades to [] on every error). Empties are NOT
+    cached (see ``_window_articles``), so a transient outage self-heals on
+    the next run; a genuinely news-less month re-hits the feed each run
+    (acceptable: rare, and the feed caps at ~100 items even for quiet months).
+  * Cosmetic: cached Articles carry the search QUERY in their ``ticker``
+    field (the adapter's attribution convention), not the symbol — the real
+    ticker is passed to the analyst separately.
 
 Transports are injectable (``fetch_fn``/``sleep_fn``) so tests run offline.
 Fetched articles are cached under ``data/news_history/<TICKER>/<WINDOW>.json``
@@ -226,7 +241,15 @@ def _window_articles(cache: NewsHistoryCache, ticker: str, window: str,
             return _filter_window(cached, first, last)
     query = pipe._google_query(book, ticker_q)
     arts = fetch(query, first.isoformat(), last.isoformat())
-    cache.put(ticker, window, arts)
+    if arts:
+        cache.put(ticker, window, arts)
+    else:
+        # Corner case: [] is indistinguishable from a feed failure (the
+        # adapter swallows every error into an empty list). Never cache an
+        # empty result — a transient outage would otherwise poison this
+        # window permanently. Retry on the next run instead.
+        log.warning("news-backtest %s/%s: empty fetch — not caching",
+                    ticker, window)
     sleep_fn(sleep_s)  # polite pacing of the unofficial feed (every real fetch)
     return _filter_window(arts, first, last)
 
@@ -263,6 +286,11 @@ def summarize(outcomes: list[WindowOutcome]) -> dict:
     flat_verdicts = [o for o in outcomes if sign_of(o.direction) == 0.0]
     flagged = [o for o in outcomes if o.hallucination_flag]
     no_news = [o for o in outcomes if o.n_articles == 0]
+    # Direction mix of the directional verdicts. If this is a single value,
+    # hit_rate == always_long_baseline BY CONSTRUCTION (see module docstring).
+    direction_mix: dict[str, int] = {}
+    for o in directional:
+        direction_mix[o.direction] = direction_mix.get(o.direction, 0) + 1
     n = len(scored)
     hits = sum(o.hit for o in scored)
     baseline = sum(1 for o in scored if o.realized == "long")
@@ -289,5 +317,6 @@ def summarize(outcomes: list[WindowOutcome]) -> dict:
         "directional_verdicts": len(directional),
         "hallucination_flagged": len(flagged),
         "no_news_windows": len(no_news),
+        "direction_mix": direction_mix,
         "by_ticker": by_ticker,
     }

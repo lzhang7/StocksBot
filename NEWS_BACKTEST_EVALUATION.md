@@ -41,9 +41,17 @@ tests whether free sources have changed that, empirically where possible.*
 
 ## Honest caveats (read before trusting any news-leg number)
 
-- **~100 items/query cap** (Google News RSS): busy months truncate, so the
-  corpus is a *sample biased toward high-volume news*, not a census. Report
-  per-ticker article volume next to hit-rate.
+- **~100 items/query cap** (Google News RSS): empirically EVERY month of the
+  first 12-month run returned exactly 100 items (2026-12-13 audit), so the cap
+  truncates all months, not just busy ones — the corpus is a *sample biased
+  toward high-volume news*, not a census. Report per-ticker article volume
+  next to hit-rate.
+- **Single-direction verdict streams make the baseline comparison vacuous:**
+  if every window gets the same directional verdict (as in the first run —
+  24/24 `buy`), the hit-rate is IDENTICAL to the always-long baseline by
+  construction, whatever the market did. The CLI now prints a direction-mix
+  line and warns on single-direction streams; treat any hit-rate without
+  directional diversity as uninformative.
 - **Headlines only**: RSS carries title/link/pubDate — no full text or
   summary. The live path additionally sees yfinance summaries, so the backtest
   corpus is strictly less information than live. Keep comparisons conservative.
@@ -64,8 +72,10 @@ tests whether free sources have changed that, empirically where possible.*
       `news-backtest` harness (free, keyless)? — **APPROVED 2026-12-13,
       BUILT and live-run same day** (`stockbot/news_backtest.py`,
       `run.py news-backtest`). First 12-month SPY+XLE measurement: 45% hit-rate
-      vs 45% always-long baseline (20 scored windows) — no measurable standalone
-      news-leg edge at this sample size; corpus accumulates via shadow mode.
+      vs 45% always-long baseline (20 scored windows). CAVEAT: every window got
+      a `buy` verdict, so this equality is structural (single-direction stream),
+      not evidence of parity — see the direction-mix warning above. The corpus
+      accumulates via shadow mode.
 - [ ] Approve registering a free Finnhub account for the 1-year per-ticker
       history check? — **DEFERRED 2026-12-13** (owner: no signups).
 - [x] Defer GDELT / Alpha Vantage until the first two prove out? — **DEFERRED

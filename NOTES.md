@@ -29,10 +29,12 @@ What Phase 3A added:
   re-runs never re-hit the feed; requests are paced (default 2 s apart).
   Results land in a new additive ledger table `news_backtest`.
   **First live measurement (2026-12-13, 12 months, SPY+XLE, local qwen4-35b):
-  45% hit-rate vs 45% always-long baseline (20 scored windows) — i.e. the news
-  leg shows NO measurable standalone edge over passive long at this sample size.
-  This is exactly the kind of number the harness exists to produce honestly;
-  the corpus keeps accumulating via shadow mode.**
+  45% hit-rate vs 45% always-long baseline (20 scored windows). CAVEAT (audit
+  pass below): every window got a `buy` verdict, so this equality is
+  STRUCTURAL, not evidence of parity — a single-direction verdict stream makes
+  hit-rate ≡ always-long baseline by construction. The comparison only becomes
+  informative once flat/short verdicts appear; the corpus keeps accumulating
+  via shadow mode.**
 - **Historical news adapter** (`data_news.fetch_google_news_history` +
   `build_history_query`): shares one RSS parser with the live adapter
   (`_parse_google_rss`) so normalization/GMT-date handling can't diverge.
@@ -58,9 +60,58 @@ What Phase 3A added:
   both tests were always executing); orphaned pre-v2 flat model files under
   `data/models/` deleted (the per-book `data/models/core/` files remain).
 
-Tests: 17 → 24 learning (all passing) + 7 web. Live-verified: `run`,
+Tests: 17 → 24 learning at Phase 3A, → 26 after the bug-fix pass,
+→ 28 after the audit pass below (all passing) + 7 web. Live-verified: `run`,
 `e2e` (5/5), `report`, `news-backtest` (12-month SPY+XLE), `catchup` skip
 path, launchd fire.
+
+## Phase 3A audit pass (2026-12-13) — caveats, corner cases, gaps
+
+Independent review of the Phase 3A work (code + ledger + cached corpus) against
+its own claims. Verdict: the shipped claims held up — the 45%/45% numbers were
+reproduced from the ledger (20 scored windows, 9 hits, 9 realized-long), and
+all 24 cached windows contain exactly 100 articles with every pubDate inside
+the correct month, so the `after:`/`before:` feed operators genuinely work.
+Findings, fixes, and open gaps:
+
+1. **The 45%-vs-45% headline was structurally vacuous, not evidence of
+   parity.** Every one of the 24 windows got a `buy` verdict (0 flat, 0 short),
+   so hit-rate ≡ always-long baseline *by construction* for any single-direction
+   verdict stream. Fixed: `summarize()` now reports a `direction_mix`, and the
+   CLI prints it with an explicit warning when the stream is single-direction.
+   The caveat is documented in `news_backtest.py` and
+   NEWS_BACKTEST_EVALUATION.md.
+2. **The ~100-items/query cap truncates EVERY month, not just "busy" ones**
+   (all 24 cached windows returned exactly 100 items). Caveat wording corrected
+   in the module docstring and the evaluation doc.
+3. **Cache-poisoning corner case (fixed):** `_window_articles` used to cache
+   empty fetch results, and the adapter degrades every failure (network error,
+   rate limit, feed change) to `[]` — a transient outage would have permanently
+   poisoned that window's cache file. Empty results are now NOT cached; the
+   window is retried on the next run. Trade-off documented: a genuinely
+   news-less month re-hits the feed each run (acceptable: rare, and requests
+   are paced).
+4. **Append-only ledger duplicates are by design, now documented:** re-running
+   the harness appends new `(ticker, window)` rows rather than replacing them
+   (SPY 2026-10/11/12 are duplicated in `news_backtest` because the harness
+   ran twice). `news_backtest_latest()` is the dedup read path; the CLI
+   summarizes its in-memory run, not the table. The
+   `record_news_backtest` docstring was corrected (it previously claimed
+   `summarize()` reads the table — it doesn't).
+5. **Cosmetic convention documented:** Google-News Articles carry the search
+   QUERY in their `ticker` field (an attribution tag), not the symbol; the real
+   ticker is passed to the analyst separately. Noted in `data_news.py` so no
+   one "fixes" it into a bug.
+6. **Doc tension resolved:** PIVOT_PLAN §2.2.3 said the RSS path is
+   "unverified" while NEWS_BACKTEST_EVALUATION.md said "live-tested" — both
+   are true but read as contradictory. PIVOT_PLAN wording now distinguishes
+   "the feed works (verified)" from "its adequacy as a source is unproven
+   (on hold)".
+
+Open gap (owner decision, unchanged): the news leg stays **on hold** pending a
+provider decision. Nothing in this audit changes that — until an adequate source
+is chosen, the shadow-mode ledger corpus remains the primary validation channel,
+and the harness numbers remain a sanity check only.
 
 ## Pivot to stockbot (2026-12-09/10) — Phase 1 complete
 

@@ -160,8 +160,11 @@ A repeatable end-to-end exercise — `stockbot e2e-check` (or `backtest --e2e`):
 3. **News synthesis**: exercise the search layer (§2.3) live for SPY — query planning,
    fetch, date-filter, LLM verdict with cited URLs — and record the verdict.
    A historical news harness exists (`run.py news-backtest`, Phase 3A) but is
-   **on hold pending a provider decision** — the Google News RSS path is unverified
-   for the job (~100 items/query cap, headlines only, no point-in-time guarantee).
+   **on hold pending a provider decision**. The RSS feed itself is verified to
+   work (after:/before: windows return correctly-dated headlines), but its
+   adequacy AS A SOURCE is unproven (~100 items/query cap truncates every
+   month, headlines only, no point-in-time guarantee) — that is what is
+   unverified, not the feed's mechanics.
    The search layer still accumulates a queried-articles + verdicts +
    realized-outcomes corpus from day one, which remains the primary way to measure
    the news leg over time.

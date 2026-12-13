@@ -361,6 +361,14 @@ def cmd_news_backtest(args):
     if s["hit_rate"] is not None:
         print(f"overall hit-rate: {s['hit_rate'] * 100:.1f}% "
               f"(always-long baseline: {s['always_long_baseline'] * 100:.1f}%)")
+    mix = s.get("direction_mix") or {}
+    if mix:
+        print("direction mix (directional verdicts): "
+              + ", ".join(f"{d}×{c}" for d, c in sorted(mix.items())))
+        if len(mix) == 1:
+            print("  ⚠ single-direction verdict stream: hit-rate equals the "
+                  "always-long baseline BY CONSTRUCTION — the comparison carries "
+                  "no information until flat/short verdicts appear.")
     print(f"pending windows: {s['pending']} | flat verdicts: {s['flat_verdicts']}"
           f" | hallucination-flagged: {s['hallucination_flagged']}")
     print("\nCaveats (NEWS_BACKTEST_EVALUATION.md): ~100 items/query cap biases"

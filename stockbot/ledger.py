@@ -503,9 +503,11 @@ class Ledger:
                              realized: str = "pending",
                              hit: int | None = None) -> int:
         """One row per (ticker, window) verdict from the news-leg backtest
-        harness. The harness re-runs are idempotent per window: a repeated
-        (ticker, book, window) row simply appends a new measurement (ts
-        disambiguates); summarize() reads the latest per window."""
+        harness. Append-only by design: re-running the harness appends a new
+        measurement per window (ts disambiguates); it does NOT replace prior
+        rows, so the table can hold duplicates for the same (ticker, window).
+        Use news_backtest_latest() to read the latest per window; the CLI
+        harness itself summarizes its in-memory run, not this table."""
         with self._conn() as c:
             cur = c.execute(
                 """INSERT INTO news_backtest(ts, ticker, book, window, as_of,
