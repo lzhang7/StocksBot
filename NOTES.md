@@ -7,6 +7,30 @@ shadow mode that simulates suggestions and tracks success/failure **before real
 money**. The LLM is *not* fine-tuned — learning applies to the traditional-ML /
 fusion layer only. Broker of record: **Fidelity**.
 
+## Phase 3B (2026-12-13) — months-scale book live
+
+First Phase 3B extension (picked by observed edge: the architecture already
+supported it as config, the isolation smoke test covered it offline, and the
+news-leg edge remains unproven so the months book is the safest place to put
+the added complexity).
+
+- `months` book added to `config.yaml`: 63-trading-day horizon (~2 months),
+  long-only `equity-long`, same owner-curated universe (SPY + XLE) and `names:`
+  search queries, own fusion thresholds (long 0.30), own risk profile
+  ($50,000 starting equity, separate equity curve), per-book model files
+  (`data/models/months/<ticker>.joblib`).
+- No code change required — `books.py` deep-merges the new block; isolation is
+  per-book by construction (horizons, state keys, equity curves, defence
+  thresholds).
+- Tests: full suite green (28 learning + 7 web), including the Phase 3A
+  two-book isolation test. Live shadow run verified end-to-end: months/SPY flat,
+  months/XLE buy x13 @ $58.85 (shadow, target $70.09, deadline 2027-03-10);
+  `core` book unaffected (both flat). Brief written to
+  `data/reports/daily_2026-12-13.md`.
+- Next Phase 3B candidates (unstarted, picked by observed edge): puts/shorts/
+  options instruments, multi-horizon ensemble fusion, Fidelity order-sheet assist,
+  news-leg trust calibration (still gated on the news-leg provider decision).
+
 ## Phase 3A (2026-12-13) — news-leg backtest harness + scheduler resilience
 
 **⚠ On hold 2026-12-13 (owner): the news-leg backtest is paused pending a

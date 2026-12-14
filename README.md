@@ -73,7 +73,8 @@ books:
 
 Books are independent: separate horizons, fusion state, defence thresholds and
 model files (`data/models/<book>/<ticker>.joblib`). Nothing crosses between
-books. A future months-scale (2mo+) book is a config change, not a code change.
+books. `config.yaml` ships two books: `core` (21d) and `months` (63d, Phase 3B);
+both are a config change, not a code change.
 
 ## LLM: LM Studio (default)
 

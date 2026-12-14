@@ -361,8 +361,11 @@ and GDELT remain deferred.
 - Two-book isolation regression test at the pipeline level (63d book smoke).
 
 **Phase 3B — Extensions, picked by observed edge.**
-- Months-scale (2mo+) book as a live book — the architecture already supports it as
-  config; the isolation smoke test now covers it offline.
+- Months-scale (2mo+) book as a live book — ✅ executed 2026-12-13: the `months`
+  book (63-trading-day horizon, long-only equity-long, SPY+XLE, own equity/risk
+  profile) is live in `config.yaml`. Architecture required no code change; the
+  Phase 3A isolation smoke test plus a live shadow run verified it end-to-end
+  (months/XLE bought x13 shadow; months/SPY flat).
 - Puts/shorts/options as additional instruments.
 - Multi-horizon ensemble fusion (NOTES idea #5).
 - Fidelity order-sheet assist mode (NOTES idea #1a) — plain stock orders are trivially
